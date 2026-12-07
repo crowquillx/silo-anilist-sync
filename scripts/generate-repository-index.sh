@@ -56,6 +56,7 @@ jq -n \
       {
         manifest: $manifest[0],
         repo_url: $repository_url,
+        bundle_url: ($release_base + "/plugin.sigstore.json"),
         binaries: {
             "linux/amd64": {
               url: ($release_base + "/plugin-linux-amd64"),
@@ -78,6 +79,7 @@ jq -n \
 jq -e --arg version "$version" '
   (.plugins | length) == 1 and
   .plugins[0].manifest.version == $version and
+  (.plugins[0].bundle_url | endswith("/v" + $version + "/plugin.sigstore.json")) and
   (.plugins[0].binaries | keys | sort) == ["darwin/arm64", "linux/amd64", "linux/arm64"] and
   all(.plugins[0].binaries[]; .url != "" and (.checksum | test("^[0-9a-f]{64}$")))
 ' "$temporary" >/dev/null

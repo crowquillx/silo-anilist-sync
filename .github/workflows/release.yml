@@ -64,6 +64,11 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Sign the binaries: Silo shows a release signed this way as verified.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -79,6 +84,20 @@ jobs:
           find artifacts -type f -name 'plugin-*' -exec cp {} release/ \;
           cd release
           sha256sum plugin-* > checksums.txt
+      - name: Attest build provenance
+        id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release/plugin-linux-amd64
+            release/plugin-linux-arm64
+            release/plugin-darwin-arm64
+      - name: Add the Sigstore bundle
+        env:
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          jq -e '.mediaType' "$BUNDLE_PATH" >/dev/null
+          cp "$BUNDLE_PATH" release/plugin.sigstore.json
       - name: Generate Silo repository index
         run: ./scripts/generate-repository-index.sh "$GITHUB_REF_NAME" release release/repository.json
       - uses: softprops/action-gh-release@v2
@@ -89,6 +108,7 @@ jobs:
             release/plugin-linux-arm64
             release/plugin-darwin-arm64
             release/checksums.txt
+            release/plugin.sigstore.json
             release/repository.json
 
   notify-catalog:
