@@ -2,6 +2,7 @@ package silostate
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -103,5 +104,57 @@ func TestCatalogErrorsAreSafe(t *testing.T) {
 		if msg := siloErr.Error(); msg == "" || strings.Contains(msg, "private") || strings.Contains(msg, "key body") {
 			t.Errorf("status %d: unsafe message %q", status, msg)
 		}
+	}
+}
+
+func TestFileNamesReadsHiddenNamesAsThePrimaryProfile(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		primary  string // the primary profile's versions response; "" is 403
+		profiles string
+		want     string
+		hidden   bool
+	}{
+		{"primary shows the names", `{"items":[{"file_name":"Show - S01E01 [AniDB Anime=23].mkv"}]}`, `{"items":[{"id":"main","is_primary":true},{"id":"p"}]}`, "Show - S01E01 [AniDB Anime=23].mkv", false},
+		{"primary hides them too", `{"items":[{}]}`, `{"items":[{"id":"main","is_primary":true},{"id":"p"}]}`, "", true},
+		{"primary refused", "", `{"items":[{"id":"main","is_primary":true},{"id":"p"}]}`, "", true},
+		{"selected profile is the primary", `{"items":[{}]}`, `{"items":[{"id":"p","is_primary":true}]}`, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v2/profiles":
+					_, _ = w.Write([]byte(tc.profiles))
+				case "/api/v2/catalog/items/e1/versions":
+					if r.Header.Get("X-Profile-Id") == "p" {
+						_, _ = w.Write([]byte(`{"items":[{"file_id":"1"}]}`))
+						return
+					}
+					if r.Header.Get("X-Profile-Id") != "main" {
+						t.Errorf("versions read as %q", r.Header.Get("X-Profile-Id"))
+					}
+					if tc.primary == "" {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					_, _ = w.Write([]byte(tc.primary))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			client := NewClient(Config{BaseURL: server.URL, APIKey: "key", ProfileID: "p"})
+			names, found, err := client.FileNames(context.Background(), "e1")
+			if tc.hidden {
+				var siloErr *Error
+				if !errors.As(err, &siloErr) || siloErr.Kind != PermissionDenied || !strings.Contains(err.Error(), "administrator") {
+					t.Fatalf("err = %v", err)
+				}
+				return
+			}
+			if err != nil || !found || len(names) != 1 || names[0] != tc.want {
+				t.Fatalf("names=%v found=%v err=%v", names, found, err)
+			}
+		})
 	}
 }

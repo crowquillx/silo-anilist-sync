@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -63,6 +64,12 @@ func (c Config) Validate() error {
 type Client struct {
 	config Config
 	http   *http.Client
+
+	// primaryMu guards primary, the API key account's primary profile, which
+	// validateProfile records. Silo shows file names to an administrator only
+	// as that profile.
+	primaryMu sync.Mutex
+	primary   string
 }
 
 func NewClient(config Config) *Client {
@@ -81,32 +88,75 @@ func (c *Client) ValidateProfile(ctx context.Context) error {
 	return c.validateProfile(ctx)
 }
 
+// problem is the error body Silo sends: an RFC 9457 problem document, or
+// the {error, message} body of servers before December 2026. It is read only
+// to tell Silo's own errors apart and is never shown.
+type problem struct {
+	Type    string `json:"type"`
+	Detail  string `json:"detail"`
+	Error   string `json:"error"`
+	Message string `json:"message"`
+}
+
+func (p problem) notFound(subject string) bool {
+	if p.Error != "not_found" && !strings.HasSuffix(p.Type, "/not_found") {
+		return false
+	}
+	return strings.Contains(strings.ToLower(p.Detail+" "+p.Message), subject)
+}
+
 func (c *Client) validateProfile(ctx context.Context) error {
 	var response struct {
-		Profiles []struct {
-			ID string `json:"id"`
-		} `json:"profiles"`
-		Error   string `json:"error"`
-		Message string `json:"message"`
+		Items []struct {
+			ID        string `json:"id"`
+			IsPrimary bool   `json:"is_primary"`
+		} `json:"items"`
+		problem
 	}
-	status, err := c.get(ctx, "/api/v1/profiles", &response)
+	status, err := c.get(ctx, "/api/v2/profiles", &response)
 	if err != nil {
 		return err
 	}
 	if status == http.StatusNotFound {
 		// Silo answers an unknown X-Profile-Id with its own not_found error;
 		// any other 404 means the URL does not lead to Silo's API.
-		if response.Error == "not_found" && strings.Contains(strings.ToLower(response.Message), "profile") {
+		if response.notFound("profile") {
 			return &Error{InvalidConfig, "Silo profile ID was not found for this API key's account; check the profile ID"}
 		}
 		return &Error{Permanent, "Silo profile verification endpoint was not found; check the server URL"}
 	}
-	for _, profile := range response.Profiles {
+	found := false
+	for _, profile := range response.Items {
 		if profile.ID == c.config.ProfileID {
-			return nil
+			found = true
+		}
+		if profile.IsPrimary {
+			c.primaryMu.Lock()
+			c.primary = profile.ID
+			c.primaryMu.Unlock()
 		}
 	}
+	if found {
+		return nil
+	}
 	return &Error{PermissionDenied, "Silo API key cannot access the selected profile; reconnect with the correct account and profile"}
+}
+
+// primaryProfile returns the API key account's primary profile, reading the
+// account's profiles once.
+func (c *Client) primaryProfile(ctx context.Context) (string, error) {
+	c.primaryMu.Lock()
+	primary := c.primary
+	c.primaryMu.Unlock()
+	if primary != "" {
+		return primary, nil
+	}
+	if err := c.validateProfile(ctx); err != nil {
+		return "", err
+	}
+	c.primaryMu.Lock()
+	defer c.primaryMu.Unlock()
+	return c.primary, nil
 }
 
 func (c *Client) Played(ctx context.Context, mediaItemID string) (bool, error) {
@@ -129,7 +179,7 @@ func (c *Client) Played(ctx context.Context, mediaItemID string) (bool, error) {
 			Played *bool `json:"played"`
 		} `json:"user_state"`
 	}
-	status, err := c.get(ctx, "/api/v1/catalog/items/"+url.PathEscape(mediaItemID), &item)
+	status, err := c.get(ctx, "/api/v2/catalog/items/"+url.PathEscape(mediaItemID), &item)
 	if err != nil {
 		return false, err
 	}
@@ -149,6 +199,11 @@ func (c *Client) get(ctx context.Context, path string, target any) (int, error) 
 // getJSON reads one Silo response into target. purpose names the request in
 // the fixed error messages, and limit caps the body Silo may send.
 func (c *Client) getJSON(ctx context.Context, path string, query url.Values, target any, purpose string, limit int64) (int, error) {
+	return c.getJSONAs(ctx, c.config.ProfileID, path, query, target, purpose, limit)
+}
+
+// getJSONAs is getJSON read as profile rather than the configured one.
+func (c *Client) getJSONAs(ctx context.Context, profile, path string, query url.Values, target any, purpose string, limit int64) (int, error) {
 	address := strings.TrimRight(c.config.BaseURL, "/") + path
 	if len(query) > 0 {
 		address += "?" + query.Encode()
@@ -158,7 +213,7 @@ func (c *Client) getJSON(ctx context.Context, path string, query url.Values, tar
 		return 0, &Error{InvalidConfig, "Silo server URL is invalid"}
 	}
 	req.Header.Set("Authorization", "Bearer "+c.config.APIKey)
-	req.Header.Set("X-Profile-Id", c.config.ProfileID)
+	req.Header.Set("X-Profile-Id", profile)
 	req.Header.Set("Accept", "application/json")
 	response, err := c.http.Do(req)
 	if err != nil {

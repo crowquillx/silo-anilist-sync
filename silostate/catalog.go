@@ -2,6 +2,7 @@ package silostate
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -51,8 +52,14 @@ func (c *Client) validID(id string) bool {
 }
 
 // FileNames returns the file names of an item's versions. found is false when
-// the profile has no such item. Silo hides file paths from viewers without
-// file-path visibility but always returns the names.
+// the profile has no such item.
+//
+// Silo shows file names only to an administrator acting as their primary
+// profile, or to an account that curates metadata. For any other profile it
+// leaves the names out, and FileNames reads them again as the API key
+// account's primary profile. When that is not allowed either, it fails
+// rather than return names that cannot tell a Shoko VFS link from an
+// ordinary file.
 func (c *Client) FileNames(ctx context.Context, itemID string) ([]string, bool, error) {
 	if err := c.config.Validate(); err != nil {
 		return nil, false, err
@@ -62,12 +69,42 @@ func (c *Client) FileNames(ctx context.Context, itemID string) ([]string, bool, 
 	}
 	ctx, cancel := contextWithRequestTimeout(ctx)
 	defer cancel()
+	names, found, err := c.fileNamesAs(ctx, c.config.ProfileID, itemID)
+	if err != nil || !found || !anyEmpty(names) {
+		return names, found, err
+	}
+	primary, err := c.primaryProfile(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if primary == "" || primary == c.config.ProfileID {
+		return nil, false, errFileNamesHidden
+	}
+	names, found, err = c.fileNamesAs(ctx, primary, itemID)
+	var siloErr *Error
+	if errors.As(err, &siloErr) && siloErr.Kind == PermissionDenied {
+		return nil, false, errFileNamesHidden
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if !found || anyEmpty(names) {
+		// The primary profile cannot see the item, or Silo hides the names
+		// from it too: the account is not an administrator.
+		return nil, false, errFileNamesHidden
+	}
+	return names, true, nil
+}
+
+var errFileNamesHidden = &Error{PermissionDenied, "Silo hides file names from this API key, so Shoko VFS episodes cannot be recognised; reconnect with an API key of a Silo administrator"}
+
+func (c *Client) fileNamesAs(ctx context.Context, profile, itemID string) ([]string, bool, error) {
 	var response struct {
 		Items []struct {
 			FileName string `json:"file_name"`
 		} `json:"items"`
 	}
-	status, err := c.getJSON(ctx, "/api/v2/catalog/items/"+url.PathEscape(itemID)+"/versions", nil, &response, lookupPurpose, catalogResponseBytes)
+	status, err := c.getJSONAs(ctx, profile, "/api/v2/catalog/items/"+url.PathEscape(itemID)+"/versions", nil, &response, lookupPurpose, catalogResponseBytes)
 	if err != nil {
 		return nil, false, err
 	}
@@ -79,6 +116,15 @@ func (c *Client) FileNames(ctx context.Context, itemID string) ([]string, bool, 
 		names = append(names, item.FileName)
 	}
 	return names, true, nil
+}
+
+func anyEmpty(names []string) bool {
+	for _, name := range names {
+		if strings.TrimSpace(name) == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Series lists every series the profile can see.

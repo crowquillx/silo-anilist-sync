@@ -16,14 +16,14 @@ func TestPlayedRequiresExactProfileAndItem(t *testing.T) {
 		wantPlayed           bool
 		wantKind             *Kind
 	}{
-		{"watched", `{"profiles":[{"id":"p"}]}`, `{"content_id":"episode-1","user_state":{"played":true}}`, 200, true, nil},
-		{"unwatched", `{"profiles":[{"id":"p"}]}`, `{"content_id":"episode-1","user_state":{"played":false}}`, 200, false, nil},
-		{"missing state", `{"profiles":[{"id":"p"}]}`, `{"content_id":"episode-1"}`, 200, false, nil},
-		{"missing item", `{"profiles":[{"id":"p"}]}`, ``, 404, false, nil},
-		{"wrong profile", `{"profiles":[{"id":"other"}]}`, `{"content_id":"episode-1","user_state":{"played":true}}`, 200, false, kindPtr(PermissionDenied)},
-		{"wrong item", `{"profiles":[{"id":"p"}]}`, `{"content_id":"other","user_state":{"played":true}}`, 200, false, kindPtr(Permanent)},
-		{"malformed response", `{"profiles":[{"id":"p"}]}`, `{"private":"api-secret",`, 200, false, kindPtr(Temporary)},
-		{"oversized response", `{"profiles":[{"id":"p"}]}`, strings.Repeat("x", maxResponseBytes+1), 200, false, kindPtr(Temporary)},
+		{"watched", `{"items":[{"id":"p"}]}`, `{"content_id":"episode-1","user_state":{"played":true}}`, 200, true, nil},
+		{"unwatched", `{"items":[{"id":"p"}]}`, `{"content_id":"episode-1","user_state":{"played":false}}`, 200, false, nil},
+		{"missing state", `{"items":[{"id":"p"}]}`, `{"content_id":"episode-1"}`, 200, false, nil},
+		{"missing item", `{"items":[{"id":"p"}]}`, ``, 404, false, nil},
+		{"wrong profile", `{"items":[{"id":"other"}]}`, `{"content_id":"episode-1","user_state":{"played":true}}`, 200, false, kindPtr(PermissionDenied)},
+		{"wrong item", `{"items":[{"id":"p"}]}`, `{"content_id":"other","user_state":{"played":true}}`, 200, false, kindPtr(Permanent)},
+		{"malformed response", `{"items":[{"id":"p"}]}`, `{"private":"api-secret",`, 200, false, kindPtr(Temporary)},
+		{"oversized response", `{"items":[{"id":"p"}]}`, strings.Repeat("x", maxResponseBytes+1), 200, false, kindPtr(Temporary)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			catalogCalls := 0
@@ -31,12 +31,12 @@ func TestPlayedRequiresExactProfileAndItem(t *testing.T) {
 				if r.Header.Get("Authorization") != "Bearer api-secret" || r.Header.Get("X-Profile-Id") != "p" {
 					t.Error("scope missing")
 				}
-				if r.URL.Path == "/base/api/v1/profiles" {
+				if r.URL.Path == "/base/api/v2/profiles" {
 					_, _ = w.Write([]byte(tc.profiles))
 					return
 				}
 				catalogCalls++
-				if r.URL.Path != "/base/api/v1/catalog/items/episode-1" {
+				if r.URL.Path != "/base/api/v2/catalog/items/episode-1" {
 					t.Errorf("wrong item path %q", r.URL.Path)
 				}
 				w.WriteHeader(tc.status)
@@ -118,7 +118,9 @@ func TestValidateProfileTellsUnknownProfileFromWrongURL(t *testing.T) {
 		kind       Kind
 		message    string
 	}{
-		{"unknown profile", `{"error":"not_found","message":"Profile not found"}`, InvalidConfig, "Silo profile ID was not found"},
+		{"unknown profile", `{"type":"https://siloserver.org/docs/api/v2/problems/not_found","title":"Not found","status":404,"detail":"Profile not found"}`, InvalidConfig, "Silo profile ID was not found"},
+		{"unknown profile on an older server", `{"error":"not_found","message":"Profile not found"}`, InvalidConfig, "Silo profile ID was not found"},
+		{"other not found problem", `{"type":"https://siloserver.org/docs/api/v2/problems/not_found","detail":"Item not found"}`, Permanent, "check the server URL"},
 		{"not Silo", `404 page not found`, Permanent, "check the server URL"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

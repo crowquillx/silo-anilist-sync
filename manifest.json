@@ -132,7 +132,7 @@
               {
                 "key": "api_key",
                 "label": "Silo API key",
-                "description": "An API key for the Silo account that owns this profile. Stored with this connection.",
+                "description": "An API key of the Silo administrator account that owns this profile. Stored with this connection.",
                 "control": "ADMIN_FORM_CONTROL_PASSWORD",
                 "secret": true,
                 "required": true
@@ -140,7 +140,7 @@
               {
                 "key": "profile_id",
                 "label": "Silo profile ID",
-                "description": "The ID of the profile you are connecting. Copy its id from GET /api/v1/profiles.",
+                "description": "The ID of the profile you are connecting. Copy its id from GET /api/v2/profiles.",
                 "control": "ADMIN_FORM_CONTROL_TEXT",
                 "required": true
               }

@@ -40,9 +40,9 @@ func TestZeroStopVerifiesSiloWatchedState(t *testing.T) {
 					t.Error("incorrect Silo credential or profile")
 				}
 				switch r.URL.Path {
-				case "/api/v1/profiles":
-					_, _ = w.Write([]byte(`{"profiles":[{"id":"profile-a"}]}`))
-				case "/api/v1/catalog/items/episode-tvdb-100-1-1":
+				case "/api/v2/profiles":
+					_, _ = w.Write([]byte(`{"items":[{"id":"profile-a","is_primary":true}]}`))
+				case "/api/v2/catalog/items/episode-tvdb-100-1-1":
 					_ = json.NewEncoder(w).Encode(map[string]any{"content_id": "episode-tvdb-100-1-1", "user_state": map[string]any{"played": tc.played}})
 				case "/api/v2/catalog/items/episode-tvdb-100-1-1/versions":
 					_, _ = w.Write([]byte(`{"items":[{"file_name":"Show - S01E01.mkv"}]}`))
@@ -108,10 +108,10 @@ func TestZeroStopVerifiesSiloWatchedState(t *testing.T) {
 
 func TestVerifiedConnectionStoresOnlyItsOwnScope(t *testing.T) {
 	silo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/profiles" || r.Header.Get("Authorization") != "Bearer silo-secret" {
+		if r.URL.Path != "/api/v2/profiles" || r.Header.Get("Authorization") != "Bearer silo-secret" {
 			t.Error("incorrect verification request")
 		}
-		_, _ = w.Write([]byte(`{"profiles":[{"id":"profile-a"}]}`))
+		_, _ = w.Write([]byte(`{"items":[{"id":"profile-a","is_primary":true}]}`))
 	}))
 	defer silo.Close()
 	anilistCalls := 0
