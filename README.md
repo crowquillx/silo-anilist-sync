@@ -18,7 +18,19 @@ For players that report completed playback at position zero, use **AniList with 
 
 - **Watch progress.** Finished episodes and movies advance AniList progress, never lower it. Silo's own watched threshold decides when a play is finished. A finished play that could not be sent, for example while AniList was down, is sent with Silo's next sync. Two cases are not covered. A play that finished while the plugin was not running reaches it later as an ordinary watched mark, which is sent only with **Send manually marked watched items** on. And a play waiting to be sent belongs to the AniList account it was watched under, so connecting a different account drops it. Watching a planned, paused or dropped anime moves it to Watching, and the last episode completes it. Finishing a rewatch completes it and counts the rewatch.
 - **Movie ratings.** Ratings sync both ways for movies, converted between Silo's 1 to 10 and AniList's 100-point scores. Series ratings and dropped shows are not synced, because one Silo series usually spans several AniList entries.
-- **History imports.** AniList progress is mapped back to TVDB, TMDB or IMDb episodes and movies through AniBridge. After the first sync, imports read only entries changed since the last one.
+- **History imports.** AniList progress is mapped back to TVDB episodes and TMDB movies through animap, and to TVDB, TMDB or IMDb episodes and movies through AniBridge where animap has no answer. After the first sync, imports read only entries changed since the last one.
+
+## Mapping data
+
+The plugin maps between AniList and Silo's TVDB, TMDB and IMDb IDs with these sources, in this order:
+
+1. **[animap](https://github.com/cplieger/animap)**, a weekly, validated mapping of AniDB episodes to AniList entries, TVDB episodes with their TVDB episode IDs, and TMDB movies. It answers TVDB episodes, TMDB movies and AniDB episodes. It has no TMDB TV or IMDb IDs.
+2. **[AniBridge](https://github.com/anibridge/anibridge-mappings)**, which also answers TMDB TV shows and IMDb IDs.
+3. **[Anime-Lists](https://github.com/Anime-Lists/anime-lists)**, with **[ARM](https://github.com/BeeeQueue/arm-server)** for its AniDB to AniList link.
+
+animap answers first wherever it can. When it places an episode, that placement is used even where another source differs; when it says an episode lands nowhere on TVDB, nothing is imported for it. Where it has no row, no parts for an AniList entry (it leaves an entry that may be one of several AniDB anime without parts), or only a placement carried over from Anime-Lists' defaults, the next source answers. Imports keep AniBridge's TMDB and IMDb IDs on the episodes animap places, so a Silo item with only those IDs still matches. animap lists a film AniDB splits into parts as several episodes; the plugin counts a film's AniList entry as one episode, watched with its last part.
+
+The plugin checks animap at start-up and then once a day. It first asks which release is the latest and downloads nothing when that is the copy it holds. A new release is checked against its `.sha256` file and the format's rules, saved as the last good copy in `plugin-state/dev.crowquillx.anilist-sync` in Silo's plugin cache directory, and read from there at the next start. A failed check keeps the copy held, and the mappings use the other sources until animap first loads. The plugin's **Global Configuration** can turn animap off or point it at a mirror that serves `animap.json` and `animap.json.sha256`.
 
 ## Shoko VFS libraries
 
@@ -26,8 +38,8 @@ A library built by the [ShokoAnime VFS](https://github.com/crowquillx/silo-shoko
 
 Use **AniList with Silo watched check** for profiles that watch a Shoko VFS library. With the Silo access it keeps, the plugin reads each episode's file names from Silo. Silo shows file names only to an administrator's primary profile, so for any other profile the plugin reads them as the API key account's primary profile. If Silo refuses that too, the sync fails with an error that asks for an administrator's API key, rather than mapping VFS episodes by TVDB. Every VFS link name carries its AniDB anime as `[AniDB Anime=<id>]`, and a regular season's episode numbers are that anime's AniDB numbers:
 
-- **Exports** of a VFS episode map by its AniDB anime and episode through AniBridge, or ARM for a regular episode AniBridge does not cover. Specials in `Season 00` map as AniDB specials. Credits, trailers, parodies and other extras have no AniDB episode and are not sent. A VFS episode is never mapped by its show's TVDB, TMDB or IMDb ID, so one with no AniDB mapping is rejected.
-- **Imports** first read the profile's catalog to find its VFS shows: one episode's files per season name its AniDB anime. That list is kept for 6 hours and read again in the background. Until the first reading finishes, the import asks Silo to try again in a minute, and a large catalog can take a few minutes. AniList progress that maps to a VFS show by TVDB, TMDB or IMDb is dropped. Progress is instead imported through the AniDB anime, naming each VFS episode by its own TVDB, TMDB or IMDb episode ID, so Silo marks that episode or nothing. VFS episodes without their own IDs are not imported, and the sync's warnings count entries left with no episode to mark.
+- **Exports** of a VFS episode map by its AniDB anime and episode through animap, which gives the episode's place in the AniList entry, then AniBridge, then ARM for a regular episode neither covers. Specials in `Season 00` map as AniDB specials. Credits, trailers, parodies and other extras have no AniDB episode and are not sent. A VFS episode is never mapped by its show's TVDB, TMDB or IMDb ID, so one with no AniDB mapping is rejected.
+- **Imports** first read the profile's catalog to find its VFS shows: one episode's files per season name its AniDB anime. That list is kept for 6 hours and read again in the background. Until the first reading finishes, the import asks Silo to try again in a minute, and a large catalog can take a few minutes. AniList progress that maps to a VFS show by TVDB, TMDB or IMDb is dropped. Progress is instead imported through the AniDB episodes animap, or else AniBridge, gives the AniList entry, naming each VFS episode by its own TVDB, TMDB or IMDb episode ID, so Silo marks that episode or nothing. An episode of a VFS anime that Silo shows no IDs for, or that is not in Silo yet, is named by the TVDB episode ID animap gives its AniDB episode, which the ShokoAnime VFS plugin gives the episode when Shoko links it the same way. Other VFS episodes without their own IDs are not imported, and the sync's warnings count entries left with no episode to mark.
 
 AniList tokens last about a year. When AniList rejects a token, Silo keeps the profile's plays and its Watch Providers page says to reconnect AniList.
 
@@ -38,7 +50,7 @@ Administrators find **AniList Sync** in the admin menu. It shows:
 - each connected AniList account, with token expiry, what was last sent and imported, and anything that needs a reconnect,
 - AniList entries no mapping covers, so their history was not imported,
 - recent exports AniList rejected or that will be retried, with the reason,
-- the age of the mapping data and failed downloads,
+- the age of the mapping data and failed downloads, with animap's release, when it was built and when the plugin last checked for a new one,
 - AniList's request limit and recent throttling.
 
 **Rescan all accounts on their next sync** reads every account's whole list once, for example after mappings improved. The **Full import rescan** setting does the same when turned on.
@@ -59,7 +71,7 @@ The binary is `plugin`.
 ## Acknowledgments
 
 - [AniList](https://anilist.co/) for list tracking and its API.
-- [AniBridge](https://github.com/anibridge/anibridge-mappings), [Anime-Lists](https://github.com/Anime-Lists/anime-lists) and [ARM](https://github.com/BeeeQueue/arm-server) for anime mappings.
+- [animap](https://github.com/cplieger/animap), [AniBridge](https://github.com/anibridge/anibridge-mappings), [Anime-Lists](https://github.com/Anime-Lists/anime-lists) and [ARM](https://github.com/BeeeQueue/arm-server) for anime mappings. animap's data is made available under the [Open Database License 1.0](https://opendatacommons.org/licenses/odbl/1-0/) and its contents under the [Database Contents License 1.0](https://opendatacommons.org/licenses/dbcl/1-0/); it contains information from [AniDB](https://anidb.net), [anime-offline-database](https://github.com/cedya77/anime-offline-database), Anime-Lists, [AniList](https://anilist.co), [TheTVDB](https://thetvdb.com) and TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB. The plugin downloads animap at run time and does not redistribute it.
 - [AniList Connect Bridge](https://github.com/crowquillx/anilist-connect-bridge) for account activation.
 - [Silo plugin SDK](https://github.com/Silo-Server/silo-plugin-sdk) for Silo integration.
 

@@ -161,8 +161,8 @@
     {
       "key": "provider",
       "title": "AniList provider settings",
-      "description": "Watched synchronization behavior.",
-      "json_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"sync_manual_watched\":{\"type\":\"boolean\",\"default\":false},\"playback_completion_percent\":{\"type\":\"number\",\"description\":\"Ignored. Silo decides when playback counts as finished. Kept so settings saved by earlier versions stay valid.\"},\"import_full_scan\":{\"type\":\"boolean\",\"default\":false},\"only_existing_entries\":{\"type\":\"boolean\",\"default\":false}}}",
+      "description": "Watched synchronization behavior and mapping data.",
+      "json_schema": "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"sync_manual_watched\":{\"type\":\"boolean\",\"default\":false},\"playback_completion_percent\":{\"type\":\"number\",\"description\":\"Ignored. Silo decides when playback counts as finished. Kept so settings saved by earlier versions stay valid.\"},\"import_full_scan\":{\"type\":\"boolean\",\"default\":false},\"only_existing_entries\":{\"type\":\"boolean\",\"default\":false},\"animap\":{\"type\":\"boolean\",\"default\":true},\"animap_url\":{\"type\":\"string\"}}}",
       "required": false,
       "admin_form": {
         "fields": [
@@ -186,6 +186,19 @@
             "description": "Skip exports for anime absent from the connected account's list, for every profile. Each profile can also turn this on for itself. Add titles to Plan to Watch before watching. Reduces unwanted additions from false matches; does not filter Silo libraries or watched-history imports.",
             "control": "ADMIN_FORM_CONTROL_SWITCH",
             "default_value": false
+          },
+          {
+            "key": "animap",
+            "label": "Use animap mappings first",
+            "description": "Map AniDB episodes, TVDB episodes and TMDB movies to AniList with animap's weekly, validated mapping before AniBridge, Anime-Lists and ARM, which stay as fallbacks. The plugin checks for a new release at start-up and once a day, verifies its checksum and keeps the last good copy in its state directory. TMDB TV and IMDb IDs always map through AniBridge. Turn off to use only the fallbacks.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": true
+          },
+          {
+            "key": "animap_url",
+            "label": "animap download URL",
+            "description": "Leave empty for animap's latest GitHub release. A mirror must serve animap.json with its .sha256 file at the same address plus .sha256.",
+            "control": "ADMIN_FORM_CONTROL_TEXT"
           }
         ],
         "submit_label": "Save AniList settings"
@@ -196,7 +209,7 @@
   "presentation": {
     "display_name": "AniList Sync",
     "summary": "Syncs anime watch progress and movie ratings with AniList through Silo's watch-provider pipeline.",
-    "description_markdown": "Uses Silo's host-owned watch-sync pipeline for encrypted per-profile credentials, durable playback completion delivery, optional manual watched marks, retries, imports, and rich episode identity. Episode exports prefer the daily AniBridge v3 dataset, with an Anime-Lists and ARM fallback. Watch-history imports reverse-map AniList progress through AniBridge. Movie ratings sync both ways. AniList progress is monotonic and ambiguous mappings are rejected rather than guessed. An administrator page lists connected accounts, unmapped titles and recent problems.",
+    "description_markdown": "Uses Silo's host-owned watch-sync pipeline for encrypted per-profile credentials, durable playback completion delivery, optional manual watched marks, retries, imports, and rich episode identity. Episode exports and watch-history imports read animap's weekly, validated AniDB, TVDB and TMDB movie mapping first, checked daily, with the daily AniBridge v3 dataset, then Anime-Lists and ARM, as fallbacks. TMDB TV and IMDb IDs map through AniBridge. Movie ratings sync both ways. AniList progress is monotonic and ambiguous mappings are rejected rather than guessed. An administrator page lists connected accounts, unmapped titles and recent problems.",
     "setup_markdown": "To connect a profile, open Settings → Watch Providers → AniList and select Connect. Silo shows a code and a button that opens the activation page; enter the code, approve access on AniList, and return to Silo. The connection completes automatically and shows your account. AniList tokens last about one year; when one expires, Silo asks you to reconnect. Administrators can check every connection on the AniList Sync page in the admin menu. For players that report a stop at zero, connect the optional AniList with Silo watched check provider instead, using an AniList access token, your Silo server URL, a Silo API key and the current Silo profile ID; see the README. Requires a Silo server from September 24, 2026 or later.",
     "homepage_url": "https://github.com/crowquillx/silo-anilist-sync",
     "source_url": "https://github.com/crowquillx/silo-anilist-sync",

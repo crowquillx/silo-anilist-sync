@@ -334,7 +334,7 @@ func mappedTargets(ctx context.Context, dataset mapping.Catalog, event *pluginv1
 		return nil, rejected(result, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST, err.Error())
 	}
 	if len(targets) == 0 {
-		return nil, rejected(result, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT, "no unambiguous AniBridge, Anime-Lists, or ARM mapping was found")
+		return nil, rejected(result, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT, "no unambiguous animap, AniBridge, Anime-Lists, or ARM mapping was found")
 	}
 	return targets, nil
 }
@@ -365,7 +365,17 @@ func resolveTargets(ctx context.Context, dataset mapping.Catalog, media *pluginv
 	return convergedMappings(ctx, dataset, ids, season, episode)
 }
 
+// convergedMappings resolves a show episode or movie by its TVDB and TMDB
+// IDs, which must agree, and a movie by its IMDb ID when neither maps. An
+// answer from animap, which places TVDB episodes and TMDB movies, is taken
+// as it is: the other ID can only reach AniBridge's or Anime-Lists' older
+// placement, which animap supersedes.
 func convergedMappings(ctx context.Context, dataset mapping.Catalog, ids map[string]string, season, episode int) (map[int]int, error) {
+	for _, provider := range []string{"tvdb", "tmdb"} {
+		if targets, ok := dataset.ResolveAnimap(provider, ids[provider], season, episode); ok {
+			return targetsMap(targets), nil
+		}
+	}
 	var resolved map[int]int
 	for _, provider := range []string{"tvdb", "tmdb"} {
 		providerID := strings.TrimSpace(ids[provider])

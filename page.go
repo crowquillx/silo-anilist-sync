@@ -55,8 +55,8 @@ type problemRow struct {
 }
 
 type mappingRow struct {
-	Name, Loaded, Entries, Problem string
-	Warn                           bool
+	Name, Loaded, Entries, Release, Problem string
+	Warn                                    bool
 }
 
 type pageData struct {
@@ -83,7 +83,7 @@ var statusPage = template.Must(template.New("status").Parse(`<!doctype html><htm
 <td>{{if .StatusWarn}}<span class="warn">{{.Status}}</span>{{else}}{{.Status}}{{end}}<br><small>{{if .TokenWarn}}<span class="warn">{{.TokenExpires}}</span>{{else}}{{.TokenExpires}}{{end}}</small>{{if .LastError}}<br><small>Last problem {{.LastErrorAt}}: {{.LastError}}</small>{{end}}</td>
 <td>{{if .LastExport}}{{.LastExport}}<br><small>{{.Exports.Applied}} applied, {{.Exports.NoChange}} already up to date, {{.Exports.Rejected}} rejected, {{.Exports.Retried}} to retry</small>{{else}}<small>Nothing yet</small>{{end}}</td>
 <td>{{if .LastImport}}{{.LastImport}}<br><small>{{.ImportDetail}}</small>{{else}}<small>Nothing yet</small>{{end}}
-{{if .UnmappedCount}}<details><summary>{{.UnmappedCount}} not matched</summary><small>No TVDB, TMDB or IMDb mapping covers these yet, so their history was not imported. Mappings come from AniBridge and update daily.</small><ul>{{range .Unmapped}}<li><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Title}}</a>{{if .Format}} <small>{{.Format}}</small>{{end}}</li>{{end}}</ul>{{if gt .UnmappedCount (len .Unmapped)}}<small>The first {{len .Unmapped}} are shown.</small>{{end}}</details>{{end}}</td>
+{{if .UnmappedCount}}<details><summary>{{.UnmappedCount}} not matched</summary><small>No TVDB, TMDB or IMDb mapping covers these yet, so their history was not imported. Mappings come from animap and AniBridge and update daily.</small><ul>{{range .Unmapped}}<li><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Title}}</a>{{if .Format}} <small>{{.Format}}</small>{{end}}</li>{{end}}</ul>{{if gt .UnmappedCount (len .Unmapped)}}<small>The first {{len .Unmapped}} are shown.</small>{{end}}</details>{{end}}</td>
 </tr>{{end}}</tbody></table>
 {{else}}<p>No AniList connection has synced yet. Each profile connects in Settings → Watch Providers → AniList.</p>{{end}}
 <h2>Recent problems</h2>
@@ -96,7 +96,9 @@ var statusPage = template.Must(template.New("status").Parse(`<!doctype html><htm
 <p>{{.Rescan}}</p>
 <form method="post" action="rescan"><button type="submit">Rescan all accounts on their next sync</button></form>
 <h2>Mapping data</h2>
-<table><thead><tr><th>Dataset</th><th>Loaded</th><th>Entries</th><th>Problem</th></tr></thead><tbody>{{range .Mappings}}<tr><td>{{.Name}}</td><td>{{.Loaded}}</td><td>{{.Entries}}</td><td>{{if .Warn}}<span class="warn">{{.Problem}}</span>{{else}}<small>{{.Problem}}</small>{{end}}</td></tr>{{end}}</tbody></table>
+<p>animap is read first where it has an answer; AniBridge, Anime-Lists and ARM fill in where it has none, in that order.</p>
+<table><thead><tr><th>Dataset</th><th>Loaded</th><th>Entries</th><th>Release</th><th>Problem</th></tr></thead><tbody>{{range .Mappings}}<tr><td>{{.Name}}</td><td>{{.Loaded}}</td><td>{{.Entries}}</td><td><small>{{.Release}}</small></td><td>{{if .Warn}}<span class="warn">{{.Problem}}</span>{{else}}<small>{{.Problem}}</small>{{end}}</td></tr>{{end}}</tbody></table>
+<p><small>animap data is made available under the <a href="https://opendatacommons.org/licenses/odbl/1-0/" target="_blank" rel="noopener noreferrer">Open Database License 1.0</a>, its contents under the <a href="https://opendatacommons.org/licenses/dbcl/1-0/" target="_blank" rel="noopener noreferrer">Database Contents License 1.0</a>; see <a href="https://github.com/cplieger/animap" target="_blank" rel="noopener noreferrer">animap</a> for its sources.</small></p>
 <h2>AniList requests</h2>
 <p>{{.Rate}}</p>
 </html>`))
@@ -142,6 +144,39 @@ func savedMessage(saved string) string {
 	return ""
 }
 
+// mappingPageRow describes one mapping dataset, adding a notice when it
+// never loaded.
+func mappingPageRow(source mapping.SourceStatus, now time.Time, notices *[]notice) mappingRow {
+	row := mappingRow{Name: source.Name, Loaded: "Not yet", Entries: "–", Release: "–"}
+	if !source.LoadedAt.IsZero() {
+		row.Loaded, row.Entries = relative(source.LoadedAt, now), strconv.Itoa(source.Entries)
+	}
+	if source.Release != "" || !source.BuiltAt.IsZero() {
+		row.Release = source.Release
+		if !source.BuiltAt.IsZero() {
+			if row.Release != "" {
+				row.Release += ", "
+			}
+			row.Release += "built " + relative(source.BuiltAt, now)
+		}
+	}
+	if !source.CheckedAt.IsZero() {
+		row.Problem = "Checked for a new release " + relative(source.CheckedAt, now) + "."
+	}
+	if source.LastError != "" {
+		row.Warn = true
+		row.Problem = fmt.Sprintf("Download failed %s: %s. Next attempt %s.", relative(source.ErrorAt, now), source.LastError, relative(source.RetryAt, now))
+		if source.LoadedAt.IsZero() {
+			text := fmt.Sprintf("%s mapping data could not be downloaded, so exports that need it wait. Next attempt %s.", source.Name, relative(source.RetryAt, now))
+			if source.Name == "animap" {
+				text = fmt.Sprintf("animap mapping data could not be downloaded, so mappings come from AniBridge, Anime-Lists and ARM until it loads. Next attempt %s.", relative(source.RetryAt, now))
+			}
+			*notices = append(*notices, notice{true, text})
+		}
+	}
+	return row
+}
+
 func (s *server) mappingStatus() []mapping.SourceStatus {
 	if s.mappings == nil {
 		return nil
@@ -168,18 +203,7 @@ func (s *server) renderPage(ctx context.Context, saved string) (*pluginv1.Handle
 		}
 	}
 	for _, source := range s.mappingStatus() {
-		row := mappingRow{Name: source.Name, Loaded: "Not yet", Entries: "–"}
-		if !source.LoadedAt.IsZero() {
-			row.Loaded, row.Entries = relative(source.LoadedAt, now), strconv.Itoa(source.Entries)
-		}
-		if source.LastError != "" {
-			row.Warn = true
-			row.Problem = fmt.Sprintf("Download failed %s: %s. Next attempt %s.", relative(source.ErrorAt, now), source.LastError, relative(source.RetryAt, now))
-			if source.LoadedAt.IsZero() {
-				data.Notices = append(data.Notices, notice{true, fmt.Sprintf("%s mapping data could not be downloaded, so exports that need it wait. Next attempt %s.", source.Name, relative(source.RetryAt, now))})
-			}
-		}
-		data.Mappings = append(data.Mappings, row)
+		data.Mappings = append(data.Mappings, mappingPageRow(source, now, &data.Notices))
 	}
 	rate := anilist.SharedRateStatus()
 	data.Rate = "No AniList requests yet."

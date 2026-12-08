@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -14,26 +15,125 @@ import (
 
 const DefaultURL = "https://github.com/anibridge/anibridge-mappings/releases/download/v3/mappings.min.json"
 
+// Catalog is the mapping data one request reads. animap, when loaded, is
+// consulted first wherever it can answer; AniBridge, Anime-Lists and ARM
+// follow as fallbacks in that order.
 type Catalog struct {
 	AniBridge    Dataset
 	AnimeLists   AnimeListsDataset
+	animap       *animapIndex
 	arm          *ARMClient
 	reverse      ReverseIndex
 	aniBridgeErr error
 	animeListErr error
 }
 
-// Reverse resolves completed AniList progress to catalog identities, using
-// the dataset's reverse index when the client built one.
+// Reverse resolves completed AniList progress to catalog identities.
+//
+// animap answers first for an entry it holds parts for: its stated TVDB
+// placements and TMDB movie, with AniBridge's TMDB and IMDb ids added to the
+// same episode or movie. When animap states every episode, including that
+// one lands nowhere, its answer stands. When it leaves an episode unstated,
+// AniBridge answers instead, and animap's placements resting only on
+// Anime-Lists' default are used only when AniBridge has nothing. animap
+// states a TMDB movie only where it knows one, so AniBridge's movie is kept
+// when animap names none.
 func (c Catalog) Reverse(anilistID, progress int) []MediaSource {
+	fallback := c.reverseAniBridge(anilistID, progress)
+	answer, ok := c.animap.reverse(anilistID, progress)
+	if !ok {
+		return fallback
+	}
+	if answer.unstated && len(fallback) > 0 {
+		return fallback
+	}
+	sources := answer.stated
+	if answer.unstated {
+		sources = append(sources, answer.defaults...)
+	}
+	sources = enrichSources(sources, fallback)
+	if !hasMovie(sources) {
+		for _, source := range fallback {
+			if source.Movie {
+				sources = append(sources, source)
+			}
+		}
+	}
+	return sources
+}
+
+func hasMovie(sources []MediaSource) bool {
+	for _, source := range sources {
+		if source.Movie {
+			return true
+		}
+	}
+	return false
+}
+
+func (c Catalog) reverseAniBridge(anilistID, progress int) []MediaSource {
 	if c.reverse != nil {
 		return c.AniBridge.ReverseIndexed(c.reverse, anilistID, progress)
 	}
 	return c.AniBridge.Reverse(anilistID, progress)
 }
 
-// ReverseUnavailable returns a temporary error when the AniBridge dataset,
-// the only source Reverse reads, has not loaded. A catalog built from
+// enrichSources adds AniBridge's other ids to the animap sources naming the
+// same TVDB episode or TMDB movie, so a Silo item carrying only those still
+// matches. animap's placement is never changed.
+func enrichSources(sources, fallback []MediaSource) []MediaSource {
+	for i, source := range sources {
+		key := "tvdb"
+		if source.Movie {
+			key = "tmdb"
+		}
+		for _, other := range fallback {
+			if other.Movie != source.Movie || other.ExternalIDs[key] != source.ExternalIDs[key] ||
+				!source.Movie && (other.Season != source.Season || other.Episode != source.Episode) {
+				continue
+			}
+			ids := make(map[string]string, len(other.ExternalIDs))
+			for provider, id := range other.ExternalIDs {
+				ids[provider] = id
+			}
+			for provider, id := range source.ExternalIDs {
+				ids[provider] = id
+			}
+			sources[i].ExternalIDs = ids
+			break
+		}
+	}
+	return sources
+}
+
+// ResolveAnimap maps a TVDB episode or a TMDB movie through animap alone. ok
+// is false when animap does not answer, so the caller tries the fallbacks.
+// TMDB TV shows, TVDB movies and IMDb ids are not in animap.
+func (c Catalog) ResolveAnimap(provider, id string, season, episode int) ([]Target, bool) {
+	if c.animap == nil {
+		return nil, false
+	}
+	value, err := strconv.Atoi(strings.TrimSpace(id))
+	if err != nil || value < 1 {
+		return nil, false
+	}
+	var targets []Target
+	switch strings.ToLower(provider) {
+	case "tvdb":
+		if season >= 0 {
+			targets = c.animap.resolveTVDB(value, season, episode)
+		}
+	case "tmdb":
+		if season < 0 {
+			targets = c.animap.resolveMovie(value)
+		}
+	}
+	return targets, len(targets) > 0
+}
+
+// ReverseUnavailable returns a temporary error when the AniBridge dataset
+// has not loaded. animap covers only part of AniList, so imports wait for
+// AniBridge rather than reporting the rest as unmapped. A catalog built from
 // Anime-Lists alone can resolve exports but maps no AniList entry back.
 func (c Catalog) ReverseUnavailable() error {
 	if c.AniBridge == nil {
@@ -43,6 +143,9 @@ func (c Catalog) ReverseUnavailable() error {
 }
 
 func (c Catalog) Resolve(ctx context.Context, provider, id string, season, episode int) ([]Target, error) {
+	if targets, ok := c.ResolveAnimap(provider, id, season, episode); ok {
+		return targets, nil
+	}
 	direct, directErr := c.AniBridge.Resolve(provider, id, season, episode)
 	if directErr == nil && len(direct) > 0 {
 		return direct, nil
@@ -94,6 +197,9 @@ func (c Catalog) Resolve(ctx context.Context, provider, id string, season, episo
 }
 
 func (c Catalog) resolveAniDB(ctx context.Context, aniDB aniDBTarget) ([]Target, error) {
+	if targets := c.animapAniDB(aniDB); len(targets) > 0 {
+		return targets, nil
+	}
 	targets, bridgeErr := c.AniBridge.resolveAniDB(aniDB.ID, aniDB.Scope, aniDB.Episode)
 	if bridgeErr == nil && len(targets) > 0 {
 		return targets, nil
@@ -149,6 +255,20 @@ type Client struct {
 	animeLists AnimeListsDataset
 	animeList  sourceState
 	arm        *ARMClient
+
+	// animap is off until ConfigureAnimap gives it a URL. WarmAnimap
+	// checks it once a day, one check at a time under animapRefresh;
+	// animapState.loadedAt is the last successful check and animapLoadedAt
+	// when the held copy was read.
+	animapRefresh   sync.Mutex
+	animapURL       string
+	animapDir       string
+	animapMinRows   int
+	animap          *animapIndex
+	animapMeta      animapMeta
+	animapState     sourceState
+	animapLoadedAt  time.Time
+	animapDiskTried bool
 }
 
 // sourceState tracks one downloaded dataset: when it loaded and, after a
@@ -186,10 +306,16 @@ type SourceStatus struct {
 	LastError string
 	ErrorAt   time.Time
 	RetryAt   time.Time
+	// Release, BuiltAt and CheckedAt describe animap: the release tag held,
+	// when that file was built, and the last successful check for a newer
+	// one.
+	Release   string    `json:",omitempty"`
+	BuiltAt   time.Time `json:",omitzero"`
+	CheckedAt time.Time `json:",omitzero"`
 }
 
-// Status reports both mapping datasets. LastError is set only while the
-// latest download attempt failed.
+// Status reports the mapping datasets, animap first while it is turned on.
+// LastError is set only while the latest download attempt failed.
 func (c *Client) Status() []SourceStatus {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -200,7 +326,17 @@ func (c *Client) Status() []SourceStatus {
 		}
 		return out
 	}
-	return []SourceStatus{status("AniBridge", c.aniBridge), status("Anime-Lists", c.animeList)}
+	var out []SourceStatus
+	if c.animapURL != "" {
+		animap := status("animap", c.animapState)
+		animap.LoadedAt, animap.CheckedAt = c.animapLoadedAt, c.animapState.loadedAt
+		animap.Release, animap.BuiltAt = c.animapMeta.Tag, c.animapMeta.GeneratedAt
+		if c.animap != nil {
+			animap.Entries = len(c.animap.entries)
+		}
+		out = append(out, animap)
+	}
+	return append(out, status("AniBridge", c.aniBridge), status("Anime-Lists", c.animeList))
 }
 
 func NewClient(httpClient *http.Client) *Client {
@@ -210,6 +346,7 @@ func NewClient(httpClient *http.Client) *Client {
 	client := &Client{
 		url: DefaultURL, animeListsURL: DefaultAnimeListsURL,
 		httpClient: httpClient, maxAge: 24 * time.Hour, now: time.Now,
+		animapMinRows: animapMinRows,
 	}
 	client.arm = newARMClient(httpClient, client.maxAge)
 	return client
@@ -218,7 +355,9 @@ func NewClient(httpClient *http.Client) *Client {
 // Dataset returns the mapping catalog, downloading a dataset when it is
 // older than a day. A failed download keeps the previous copy and is not
 // retried until its backoff passes, so an outage of the mapping host does
-// not stall every request behind a download that will fail again.
+// not stall every request behind a download that will fail again. animap is
+// not downloaded here: WarmAnimap keeps it current in the background, and
+// the catalog uses whatever copy it holds.
 func (c *Client) Dataset(ctx context.Context) (Catalog, error) {
 	c.mu.RLock()
 	if !c.due(c.aniBridge) && !c.due(c.animeList) {
@@ -267,7 +406,8 @@ func (c *Client) clock() time.Time {
 
 // catalog builds the catalog from what is loaded. A dataset that never
 // loaded contributes a temporary error, so events wait for it rather than
-// being rejected for a mapping that may exist.
+// being rejected for a mapping that may exist. animap is optional: without
+// it every lookup goes to the fallbacks.
 func (c *Client) catalog() (Catalog, error) {
 	var aniBridgeErr, animeListErr error
 	if c.dataset == nil {
@@ -276,11 +416,15 @@ func (c *Client) catalog() (Catalog, error) {
 	if c.animeLists == nil {
 		animeListErr = &TemporaryError{Err: errOrUnavailable(c.animeList.lastErr, "Anime-Lists mappings are not loaded")}
 	}
-	if c.dataset == nil && c.animeLists == nil {
+	var animap *animapIndex
+	if c.animapURL != "" {
+		animap = c.animap
+	}
+	if c.dataset == nil && c.animeLists == nil && animap == nil {
 		return Catalog{}, aniBridgeErr
 	}
 	return Catalog{
-		AniBridge: c.dataset, AnimeLists: c.animeLists, arm: c.arm, reverse: c.reverse,
+		AniBridge: c.dataset, AnimeLists: c.animeLists, animap: animap, arm: c.arm, reverse: c.reverse,
 		aniBridgeErr: aniBridgeErr, animeListErr: animeListErr,
 	}, nil
 }

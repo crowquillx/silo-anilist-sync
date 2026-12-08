@@ -47,6 +47,8 @@ type shokoIndex struct {
 	// episodes maps AniDB anime, scope and number to a Silo episode. A
 	// number two episodes claim maps to nil.
 	episodes map[shokoAniDBKey]*shokoIndexedEpisode
+	// animes are the AniDB anime with an episode in a VFS show.
+	animes map[string]struct{}
 }
 
 type shokoAniDBKey struct {
@@ -61,7 +63,16 @@ type shokoIndexedEpisode struct {
 }
 
 func newShokoIndex() *shokoIndex {
-	return &shokoIndex{shows: make(map[string]map[string]struct{}), episodes: make(map[shokoAniDBKey]*shokoIndexedEpisode)}
+	return &shokoIndex{shows: make(map[string]map[string]struct{}), episodes: make(map[shokoAniDBKey]*shokoIndexedEpisode), animes: make(map[string]struct{})}
+}
+
+// hasAnime reports whether an AniDB anime has an episode in a VFS show.
+func (x *shokoIndex) hasAnime(anime string) bool {
+	if x == nil {
+		return false
+	}
+	_, ok := x.animes[anime]
+	return ok
 }
 
 // isShow reports whether any of a show's external IDs belongs to a VFS show.
@@ -99,6 +110,7 @@ func (x *shokoIndex) addShow(series silostate.Series) {
 }
 
 func (x *shokoIndex) addEpisode(anime, scope string, number int, episode silostate.Episode) {
+	x.animes[anime] = struct{}{}
 	key := shokoAniDBKey{anime, scope, number}
 	if existing, claimed := x.episodes[key]; claimed {
 		if existing != nil && existing.contentID != episode.ContentID {
