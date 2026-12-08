@@ -187,7 +187,7 @@ func TestManifestAdvertisesWatchedImportAndDeviceCodeConfiguration(t *testing.T)
 	if err := json.Unmarshal([]byte(schema.GetJsonSchema()), &jsonSchema); err != nil {
 		t.Fatal(err)
 	}
-	if len(jsonSchema.Properties) != 4 {
+	if len(jsonSchema.Properties) != 6 {
 		t.Fatalf("schema properties = %#v", jsonSchema.Properties)
 	}
 	if _, ok := jsonSchema.Properties["client_id"]; ok {
@@ -209,11 +209,14 @@ func TestManifestAdvertisesWatchedImportAndDeviceCodeConfiguration(t *testing.T)
 		t.Fatalf("schema required = %#v", jsonSchema.Required)
 	}
 	fields := schema.GetAdminForm().GetFields()
-	if len(fields) != 3 || fields[0].GetKey() != "sync_manual_watched" ||
+	if len(fields) != 5 || fields[0].GetKey() != "sync_manual_watched" ||
 		fields[1].GetKey() != "import_full_scan" ||
 		fields[2].GetKey() != "only_existing_entries" ||
 		fields[2].GetDefaultValue() == nil || fields[2].GetDefaultValue().GetBoolValue() {
 		t.Fatalf("provider fields = %#v", fields)
+	}
+	if fields[3].GetKey() != "animap" || !fields[3].GetDefaultValue().GetBoolValue() || fields[4].GetKey() != "animap_url" {
+		t.Fatalf("animap must be on by default: %#v", fields[3:])
 	}
 	// Earlier versions saved playback_completion_percent, and
 	// the schema rejects unknown keys, so the ignored property stays declared.

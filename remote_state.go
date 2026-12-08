@@ -263,9 +263,11 @@ func remoteStates(entries []anilist.ListEntry, dataset mapping.Catalog) ([]*plug
 // remoteStatesWithShoko is remoteStates for a profile whose Shoko VFS shows
 // are known. A TVDB, TMDB or IMDb state for a VFS show is dropped, because
 // the show's seasons follow the Shoko group. The entry's AniDB episodes are
-// emitted instead, naming each VFS episode by its own external IDs. It also
-// returns how many entries were left with no state because only VFS shows
-// matched their TVDB, TMDB or IMDb mappings. A nil index changes nothing.
+// emitted instead, naming each VFS episode by its own external IDs, or, for
+// a VFS anime's episode Silo shows no IDs for, by the TVDB episode ID animap
+// gives that AniDB episode. It also returns how many entries were left with
+// no state because only VFS shows matched their TVDB, TMDB or IMDb mappings.
+// A nil index changes nothing.
 func remoteStatesWithShoko(entries []anilist.ListEntry, dataset mapping.Catalog, shows *shokoIndex) ([]*pluginv1.WatchSyncRemoteState, []anilist.ListEntry, int) {
 	var states []*pluginv1.WatchSyncRemoteState
 	var unmapped []anilist.ListEntry
@@ -283,13 +285,22 @@ func remoteStatesWithShoko(entries []anilist.ListEntry, dataset mapping.Catalog,
 			watched.LastWatchedAt = timestamppb.New(time.Unix(int64(entry.UpdatedAt), 0).UTC())
 		}
 		var entryStates []*pluginv1.WatchSyncRemoteState
+		// named holds the TVDB episodes named by their episode ID, so the
+		// same episode is not also sent by its show and number.
+		var named map[[3]string]struct{}
 		if shows != nil {
 			seen := make(map[string]struct{})
+			named = make(map[[3]string]struct{})
 			for _, source := range dataset.ReverseAniDB(entry.Media.ID, progress) {
 				key := shokoAniDBKey{anime: source.AnimeID, scope: source.Scope, number: source.Episode}
 				episode, ok := shows.episode(key.anime, key.scope, key.number)
 				if !ok || len(episode.ids) == 0 {
-					continue
+					tvdb, found := dataset.AniDBTVDBEpisode(source)
+					if !found || !shows.hasAnime(key.anime) {
+						continue
+					}
+					episode = &shokoIndexedEpisode{contentID: "tvdb:" + tvdb.EpisodeID, ids: map[string]string{"tvdb": tvdb.EpisodeID}}
+					named[[3]string{strconv.Itoa(tvdb.Series), strconv.Itoa(tvdb.Season), strconv.Itoa(tvdb.Episode)}] = struct{}{}
 				}
 				if _, dup := seen[episode.contentID]; dup {
 					continue
@@ -315,6 +326,9 @@ func remoteStatesWithShoko(entries []anilist.ListEntry, dataset mapping.Catalog,
 			}
 			if !source.Movie && shows.isShow(source.ExternalIDs) {
 				dropped = true
+				continue
+			}
+			if _, dup := named[[3]string{source.ExternalIDs["tvdb"], strconv.Itoa(source.Season), strconv.Itoa(source.Episode)}]; dup && !source.Movie {
 				continue
 			}
 			state := &pluginv1.WatchSyncRemoteState{Watched: watched}

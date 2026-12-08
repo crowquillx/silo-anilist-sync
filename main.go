@@ -39,6 +39,9 @@ type server struct {
 	importsOnce sync.Once
 	imports     *importCache
 
+	// warmOnce starts the daily animap check. See mapping_config.go.
+	warmOnce sync.Once
+
 	// shokoItems remembers which episode items are Shoko VFS links, and
 	// shokoIndexes each verified connection's Shoko VFS shows. See shoko.go.
 	shokoItemsOnce   sync.Once
@@ -260,11 +263,15 @@ func transportDetail(err error) string {
 
 func main() {
 	srv := &server{mappings: mapping.NewClient(nil), status: newStatusStore(), pending: newPendingCompletions()}
+	// Until Silo sends the settings, animap uses its defaults.
+	srv.mappings.ConfigureAnimap(mapping.DefaultAnimapURL, pluginStateDir(pluginID))
+	go srv.startAnimapWithoutConfigure()
 	authorization := device.NewService()
 	authorization.OnAuthorized = func(ctx context.Context, account anilist.Account, token string) {
 		srv.status.recordAccount(ctx, "anilist", account, token)
 	}
 	sdkruntime.ServeManifestWithOptions(manifestJSON, version,
 		sdkruntime.CapabilityServers{WatchSyncProvider: srv, HttpRoutes: srv},
-		sdkruntime.WithWatchSyncDeviceAuthorization(authorization))
+		sdkruntime.WithWatchSyncDeviceAuthorization(authorization),
+		sdkruntime.WithConfigure(srv.configureMappings))
 }

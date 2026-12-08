@@ -394,6 +394,44 @@ func TestRemoteStatesForShokoShowsUseAniDBEpisodes(t *testing.T) {
 	}
 }
 
+// With animap, a VFS anime's episode that Silo shows no IDs for is named by
+// the TVDB episode ID animap gives its AniDB episode, and that TVDB episode
+// is not sent again by its show and number.
+func TestRemoteStatesForShokoShowsNameEpisodesByAnimapTVDBIDs(t *testing.T) {
+	index, err := buildShokoIndex(context.Background(), testCatalog(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := anilist.ListEntry{ID: 9, Status: "CURRENT", Progress: 3}
+	entry.Media.ID = 42
+	entry.Media.Format = "TV"
+	dataset, err := mapping.Catalog{AniBridge: mapping.Dataset{}}.WithAnimap(strings.NewReader(`{"version":2,` +
+		`"generated_at":"2026-12-07T09:10:22Z","sources":{},"attribution":{"license":"ODbL-1.0"},"anime":[` +
+		`{"anidb_id":24,"tvdb_id":300,"last":{"regular":12},"episodes":[` +
+		`{"kind":"regular","start":1,"end":12,"tvdb":[{"season":1,"episode":1,"episode_ids":[24001,24002,24003,24004,24005,24006,24007,24008,24009,24010,24011,24012]}]}]}],` +
+		`"entries":[{"anilist_id":42,"ids":{"anidb":[24]},"parts":[{"anidb_id":24,"kind":"regular"}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	states, unmapped, skipped := remoteStatesWithShoko([]anilist.ListEntry{entry}, dataset, index)
+	if len(unmapped) != 0 || skipped != 0 {
+		t.Fatalf("unmapped=%d skipped=%d", len(unmapped), skipped)
+	}
+	keys := map[string]*pluginv1.WatchSyncRemoteState{}
+	for _, state := range states {
+		keys[state.GetProviderItemKey()] = state
+	}
+	// Episode 1 keeps Silo's own IDs; episodes 2 and 3 take animap's TVDB
+	// episode IDs; TVDB 300 S1E1, which Silo names by its own IDs, is still
+	// sent by number as before, but S1E2 and S1E3 are not sent twice.
+	if len(states) != 4 || keys["anilist:9:anidb:24:r1"].GetMedia().GetExternalIds()["imdb"] != "tt0000001" ||
+		keys["anilist:9:anidb:24:r2"].GetMedia().GetExternalIds()["tvdb"] != "24002" ||
+		keys["anilist:9:anidb:24:r3"].GetMedia().GetExternalIds()["tvdb"] != "24003" ||
+		keys["anilist:9:s1:e1"] == nil {
+		t.Fatalf("states = %v", keys)
+	}
+}
+
 func TestShokoIndexCacheWaitsThenAsksSiloToRetry(t *testing.T) {
 	cache := newShokoIndexCache()
 	cache.wait = 20 * time.Millisecond

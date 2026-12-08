@@ -25,13 +25,15 @@ func TestEncodeCatalogManifestRoundTripsThroughSiloJSONContract(t *testing.T) {
 		t.Fatalf("auth methods = %v", descriptor.GetAuthMethods())
 	}
 	fields := manifest.GetGlobalConfigSchema()[0].GetAdminForm().GetFields()
-	if len(fields) != 3 ||
+	if len(fields) != 5 ||
 		fields[0].GetControl() != pluginv1.AdminFormControl_ADMIN_FORM_CONTROL_SWITCH ||
 		fields[1].GetKey() != "import_full_scan" ||
 		fields[1].GetControl() != pluginv1.AdminFormControl_ADMIN_FORM_CONTROL_SWITCH ||
 		fields[2].GetKey() != "only_existing_entries" ||
 		fields[2].GetControl() != pluginv1.AdminFormControl_ADMIN_FORM_CONTROL_SWITCH ||
-		fields[2].GetDefaultValue() == nil || fields[2].GetDefaultValue().GetBoolValue() {
+		fields[2].GetDefaultValue() == nil || fields[2].GetDefaultValue().GetBoolValue() ||
+		fields[3].GetKey() != "animap" || !fields[3].GetDefaultValue().GetBoolValue() ||
+		fields[4].GetKey() != "animap_url" || fields[4].GetControl() != pluginv1.AdminFormControl_ADMIN_FORM_CONTROL_TEXT {
 		t.Fatalf("admin fields = %#v", fields)
 	}
 }
