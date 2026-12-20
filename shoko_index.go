@@ -138,8 +138,9 @@ type shokoCatalog interface {
 // buildShokoIndex reads the profile's series and finds its VFS shows. Each
 // regular season of a VFS show is one AniDB anime, which one episode's files
 // name. A series whose first sampled season is not a VFS link is left after
-// that sample. Any failed read fails the whole index, so a partial one never
-// lets a VFS show through.
+// that sample. A VFS show Silo numbers in another episode order than its
+// links is read episode by episode. Any failed read fails the whole index, so
+// a partial one never lets a VFS show through.
 func buildShokoIndex(ctx context.Context, catalog shokoCatalog, now time.Time) (*shokoIndex, error) {
 	series, err := catalog.Series(ctx)
 	if err != nil {
@@ -185,19 +186,36 @@ feed:
 	return index, nil
 }
 
+// shokoSeason is a regular season of a VFS show with the anime its links name.
+type shokoSeason struct {
+	anime    string
+	episodes []silostate.Episode
+}
+
+// shokoPlaced is a Silo episode placed at its AniDB anime, scope and number.
+type shokoPlaced struct {
+	anime   string
+	scope   string
+	number  int
+	episode silostate.Episode
+}
+
+// shokoLinkMatches reports whether an episode's links place it where Silo
+// does. Silo numbers a VFS show like its links unless an admin, or the
+// library, chose another episode order for it.
+func shokoLinkMatches(link shokoEpisode, episode silostate.Episode) bool {
+	return link.placed && link.season == episode.SeasonNumber && link.number == episode.EpisodeNumber
+}
+
 func indexShokoSeries(ctx context.Context, catalog shokoCatalog, series silostate.Series, index *shokoIndex, mu *sync.Mutex) error {
 	seasons, found, err := catalog.Seasons(ctx, series.ContentID)
 	if err != nil || !found {
 		return err
 	}
 	sort.Ints(seasons)
-	type seasonEpisodes struct {
-		anime    string
-		episodes []silostate.Episode
-	}
-	regular := make(map[int]seasonEpisodes)
-	vfs, sampled := false, false
-	var specials []silostate.Episode
+	regular := make(map[int]shokoSeason)
+	vfs, sampled, renumbered := false, false, false
+	var specials, all []silostate.Episode
 	for _, season := range seasons {
 		if season < 0 {
 			continue
@@ -209,48 +227,99 @@ func indexShokoSeries(ctx context.Context, catalog shokoCatalog, series silostat
 		if !found || len(episodes) == 0 {
 			continue
 		}
+		all = append(all, episodes...)
 		if season == 0 {
 			specials = episodes
 			continue
 		}
-		names, found, err := catalog.FileNames(ctx, episodes[0].ContentID)
+		link, err := readShokoLink(ctx, catalog, episodes[0])
 		if err != nil {
 			return err
 		}
-		anime := ""
-		if found {
-			anime = shokoAnime(names)
-		}
+		anime := link.anime
 		if anime == "" && !vfs && !sampled {
 			// The first regular season is not a VFS link: an ordinary show.
 			return nil
 		}
 		sampled = true
-		if anime != "" {
-			vfs = true
-			regular[season] = seasonEpisodes{anime: anime, episodes: episodes}
+		if anime == "" {
+			continue
+		}
+		vfs = true
+		regular[season] = shokoSeason{anime: anime, episodes: episodes}
+		if renumbered {
+			continue
+		}
+		if !shokoLinkMatches(link, episodes[0]) {
+			renumbered = true
+			continue
+		}
+		if len(episodes) > 1 {
+			// The season's last episode shows a season Silo merged from
+			// several, or numbers it shifted.
+			last, err := readShokoLink(ctx, catalog, episodes[len(episodes)-1])
+			if err != nil {
+				return err
+			}
+			if last.anime != "" && (last.anime != anime || !shokoLinkMatches(last, episodes[len(episodes)-1])) {
+				renumbered = true
+			}
 		}
 	}
 	if !vfs && len(specials) > 0 && !sampled {
 		// A show of extras only is a VFS show when its first extra is a link.
-		names, found, err := catalog.FileNames(ctx, specials[0].ContentID)
+		link, err := readShokoLink(ctx, catalog, specials[0])
 		if err != nil {
 			return err
 		}
-		vfs = found && shokoAnime(names) != ""
+		vfs = link.anime != ""
+		renumbered = vfs && !shokoLinkMatches(link, specials[0])
 	}
 	if !vfs {
 		return nil
 	}
-	// Specials carry their series' member index in their number; the
-	// series is the season at member+1. When that season is not in Silo,
-	// or the index is capped, the special's own files name its anime.
-	type special struct {
-		anime   string
-		number  int
-		episode silostate.Episode
+	var placed []shokoPlaced
+	if renumbered {
+		placed, err = placeShokoLinks(ctx, catalog, all)
+	} else {
+		placed, err = placeShokoNumbers(ctx, catalog, regular, specials)
 	}
-	var placed []special
+	if err != nil {
+		return err
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	index.addShow(series)
+	for _, p := range placed {
+		index.addEpisode(p.anime, p.scope, p.number, p.episode)
+	}
+	return nil
+}
+
+// readShokoLink reads one episode's VFS links. An episode Silo no longer has
+// reads as no link.
+func readShokoLink(ctx context.Context, catalog shokoCatalog, episode silostate.Episode) (shokoEpisode, error) {
+	names, found, err := catalog.FileNames(ctx, episode.ContentID)
+	if err != nil || !found {
+		return shokoEpisode{}, err
+	}
+	return shokoLink(names), nil
+}
+
+// placeShokoNumbers places the episodes of a VFS show that Silo numbers like
+// its links: a regular season's numbers are its anime's AniDB numbers.
+// Specials carry their series' member index in their number; the series is
+// the season at member+1. When that season is not in Silo, or the index is
+// capped, the special's own files name its anime.
+func placeShokoNumbers(ctx context.Context, catalog shokoCatalog, regular map[int]shokoSeason, specials []silostate.Episode) ([]shokoPlaced, error) {
+	var placed []shokoPlaced
+	for _, season := range regular {
+		for _, episode := range season.episodes {
+			if episode.EpisodeNumber > 0 {
+				placed = append(placed, shokoPlaced{season.anime, "R", episode.EpisodeNumber, episode})
+			}
+		}
+	}
 	for _, episode := range specials {
 		_, number, ok := shokoAniDBEpisode(0, episode.EpisodeNumber)
 		if !ok {
@@ -262,33 +331,38 @@ func indexShokoSeries(ctx context.Context, catalog shokoCatalog, series silostat
 			anime = regular[member+1].anime
 		}
 		if anime == "" {
-			names, found, err := catalog.FileNames(ctx, episode.ContentID)
+			link, err := readShokoLink(ctx, catalog, episode)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			if !found {
-				continue
-			}
-			anime = shokoAnime(names)
+			anime = link.anime
 		}
 		if anime != "" {
-			placed = append(placed, special{anime, number, episode})
+			placed = append(placed, shokoPlaced{anime, "S", number, episode})
 		}
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	index.addShow(series)
-	for _, season := range regular {
-		for _, episode := range season.episodes {
-			if episode.EpisodeNumber > 0 {
-				index.addEpisode(season.anime, "R", episode.EpisodeNumber, episode)
-			}
+	return placed, nil
+}
+
+// placeShokoLinks places every episode of a VFS show that Silo numbers in
+// another episode order by its own links, since neither Silo's seasons nor
+// its numbers say which AniDB episode an item is. An episode whose links do
+// not agree on one place is left out.
+func placeShokoLinks(ctx context.Context, catalog shokoCatalog, episodes []silostate.Episode) ([]shokoPlaced, error) {
+	var placed []shokoPlaced
+	for _, episode := range episodes {
+		link, err := readShokoLink(ctx, catalog, episode)
+		if err != nil {
+			return nil, err
+		}
+		if !link.placed {
+			continue
+		}
+		if scope, number, ok := shokoAniDBEpisode(link.season, link.number); ok {
+			placed = append(placed, shokoPlaced{link.anime, scope, number, episode})
 		}
 	}
-	for _, s := range placed {
-		index.addEpisode(s.anime, "S", s.number, s.episode)
-	}
-	return nil
+	return placed, nil
 }
 
 // shokoIndexCache keeps one index per verified connection. Reading a large

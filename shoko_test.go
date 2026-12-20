@@ -41,6 +41,30 @@ func TestShokoAnimeNeedsEveryFileToAgree(t *testing.T) {
 	}
 }
 
+func TestShokoLinkPlacesEpisodeWhenEveryFileAgrees(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		names           []string
+		anime           string
+		season, episode int
+		placed          bool
+	}{
+		{"one link", []string{vfsLink}, "23", 3, 5, true},
+		{"two links at one place", []string{vfsLink, strings.Replace(vfsLink, "File=700", "File=701", 1)}, "23", 3, 5, true},
+		{"links at two places", []string{vfsLink, strings.Replace(vfsLink, "S03E05", "S03E06", 1)}, "23", 0, 0, false},
+		{"link without a group", []string{"Show - S01E12 [Shoko Series=7] [AniDB Anime=23] [Shoko Episode=70] [Shoko File=700].mkv"}, "23", 1, 12, true},
+		{"special", []string{"Show - S00E1002 [Shoko Group=5] [Shoko Series=8] [AniDB Anime=23] [Shoko Episode=80] [Shoko File=800].mkv"}, "23", 0, 1002, true},
+		{"title that looks like a place", []string{"Show - S09E09 Part 2 - S01E03 [Shoko Group=5] [Shoko Series=7] [AniDB Anime=23] [Shoko Episode=70] [Shoko File=700].mkv"}, "23", 1, 3, true},
+		{"marker without a place", []string{"Show [AniDB Anime=23].mkv"}, "23", 0, 0, false},
+		{"ordinary file", []string{"Show - S03E05.mkv"}, "", 0, 0, false},
+	} {
+		got := shokoLink(tc.names)
+		if got.anime != tc.anime || got.season != tc.season || got.number != tc.episode || got.placed != tc.placed {
+			t.Errorf("%s: shokoLink = %+v", tc.name, got)
+		}
+	}
+}
+
 func TestShokoAniDBEpisodeNumbers(t *testing.T) {
 	for _, tc := range []struct {
 		season, episode int
@@ -218,6 +242,26 @@ func TestVerifiedExportMapsShokoEpisodesByAniDB(t *testing.T) {
 	}
 }
 
+// Silo can number a VFS show in another episode order than its links, so an
+// event's season and episode are not the VFS's. The link name places it.
+func TestVerifiedExportPlacesShokoEpisodesByTheirLinks(t *testing.T) {
+	silo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"items":[{"file_name":"` + strings.Replace(vfsLink, "S03E05", "S03E07", 1) + `"}]}`))
+	}))
+	defer silo.Close()
+	writes, done := fakeAniListWrites(t)
+	defer done()
+	srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
+	// Silo shows AniDB 23 episode 7 as S01E19 of a TVDB order.
+	resp, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{Context: verifiedContext(silo.URL), Events: []*pluginv1.WatchSyncEvent{finishedEpisode("e", "vfs-renumbered", 1, 19)}})
+	if err != nil || resp.GetResults()[0].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+		t.Fatalf("response=%v error=%v", resp, err)
+	}
+	if len(*writes) != 1 || (*writes)[0]["mediaId"] != float64(30) || (*writes)[0]["progress"] != float64(7) {
+		t.Fatalf("AniList writes = %v", *writes)
+	}
+}
+
 func TestStandardExportDoesNotReadSilo(t *testing.T) {
 	silo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("standard connection read Silo: %s", r.URL.Path)
@@ -330,6 +374,82 @@ func TestBuildShokoIndexFindsVFSShowsAndAniDBEpisodes(t *testing.T) {
 	}
 	if len(index.episodes) != 6 {
 		t.Errorf("episodes = %d want 6", len(index.episodes))
+	}
+}
+
+// renumberedCatalog is testCatalog's VFS show as Silo numbers it in a TVDB
+// order: AniDB 24 continues season 1, and AniDB 23's special 1 is S00E05.
+func renumberedCatalog() *fakeCatalog {
+	catalog := testCatalog()
+	catalog.seasons["vfs"] = []int{0, 1}
+	catalog.episodes["vfs"] = map[int][]silostate.Episode{
+		0: {{ContentID: "v-s1", SeasonNumber: 0, EpisodeNumber: 5, TmdbID: "9001"}, {ContentID: "v-c", SeasonNumber: 0, EpisodeNumber: 6, TvdbID: "8003"}},
+		1: {
+			{ContentID: "v-1-1", SeasonNumber: 1, EpisodeNumber: 1, TvdbID: "7001"}, {ContentID: "v-1-2", SeasonNumber: 1, EpisodeNumber: 2, TmdbID: "6002"},
+			{ContentID: "v-2-1", SeasonNumber: 1, EpisodeNumber: 3, ImdbID: "tt0000001"}, {ContentID: "v-2-2", SeasonNumber: 1, EpisodeNumber: 4},
+		},
+	}
+	catalog.files = map[string][]string{
+		"v-s1":  {link("23", "S00E01")},
+		"v-c":   {link("23", "S00E401")},
+		"v-1-1": {link("23", "S01E01")},
+		"v-1-2": {link("23", "S01E02")},
+		"v-2-1": {link("24", "S02E01")},
+		"v-2-2": {link("24", "S02E02")},
+		"p-1-1": {"Plain - S01E01.mkv"},
+	}
+	return catalog
+}
+
+func TestBuildShokoIndexPlacesRenumberedShowsByTheirLinks(t *testing.T) {
+	for name, catalog := range map[string]*fakeCatalog{
+		"merged seasons": renumberedCatalog(),
+		"shifted numbers": func() *fakeCatalog {
+			// Silo starts AniDB 23 at S01E00, so even the first episode is
+			// numbered apart from its link.
+			c := renumberedCatalog()
+			for i := range c.episodes["vfs"][1] {
+				c.episodes["vfs"][1][i].EpisodeNumber--
+			}
+			return c
+		}(),
+	} {
+		index, err := buildShokoIndex(context.Background(), catalog, time.Now())
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, tc := range []struct {
+			anime, scope string
+			number       int
+			content      string
+		}{
+			{"23", "R", 1, "v-1-1"}, {"23", "R", 2, "v-1-2"}, {"24", "R", 1, "v-2-1"}, {"24", "R", 2, "v-2-2"}, {"23", "S", 1, "v-s1"},
+		} {
+			episode, ok := index.episode(tc.anime, tc.scope, tc.number)
+			if !ok || episode.contentID != tc.content {
+				t.Errorf("%s: %s %s %d = %v %v want %s", name, tc.anime, tc.scope, tc.number, episode, ok, tc.content)
+			}
+		}
+		if len(index.episodes) != 5 || !index.isShow(map[string]string{"tvdb": "100"}) {
+			t.Errorf("%s: episodes = %v shows = %v", name, index.episodes, index.shows)
+		}
+	}
+}
+
+// A show Silo numbers like its links is read one episode's files at each end
+// of a season, not every episode's.
+func TestBuildShokoIndexSamplesShowsNumberedLikeTheirLinks(t *testing.T) {
+	catalog := testCatalog()
+	catalog.files["v-1-2"] = []string{link("23", "S01E02")}
+	catalog.files["v-2-2"] = []string{link("24", "S02E02")}
+	if _, err := buildShokoIndex(context.Background(), catalog, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// The series, 2 season lists, the VFS show's 3 episode lists and the
+	// ordinary show's first, and the files of the VFS seasons' first and
+	// last episodes and of the ordinary show's first.
+	if catalog.reads != 1+2+4+5 {
+		t.Errorf("reads = %d want 12", catalog.reads)
 	}
 }
 

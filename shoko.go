@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,12 @@ import (
 // mapped by its AniDB anime and episode number, never by its show's TVDB or
 // TMDB ID and season.
 var shokoAniDBAnimeMarker = regexp.MustCompile(`\[AniDB Anime=([1-9][0-9]*)\]`)
+
+// shokoLinkPosition matches where a VFS link name places its episode: the
+// " - S03E05" its markers follow, up to its AniDB anime. Silo can number a
+// show in another episode order than its files, so the link name, not Silo's
+// season and episode, says which AniDB episode an item is.
+var shokoLinkPosition = regexp.MustCompile(` - S([0-9]+)E([0-9]+)(?: \[[^\]]*\])* \[AniDB Anime=([1-9][0-9]*)\]`)
 
 const (
 	// shokoSpecialsBlock is the range of season-zero numbers each series of a
@@ -55,6 +62,29 @@ func shokoAnime(fileNames []string) string {
 	return anime
 }
 
+// shokoLink reads an item's VFS link names: their AniDB anime, and the
+// season and episode they place it at when every name gives the same one.
+func shokoLink(fileNames []string) shokoEpisode {
+	episode := shokoEpisode{anime: shokoAnime(fileNames)}
+	if episode.anime == "" {
+		return episode
+	}
+	for i, name := range fileNames {
+		match := shokoLinkPosition.FindStringSubmatch(name)
+		if match == nil || match[3] != episode.anime {
+			return shokoEpisode{anime: episode.anime}
+		}
+		season, seasonErr := strconv.Atoi(match[1])
+		number, numberErr := strconv.Atoi(match[2])
+		if seasonErr != nil || numberErr != nil || (i > 0 && (season != episode.season || number != episode.number)) {
+			return shokoEpisode{anime: episode.anime}
+		}
+		episode.season, episode.number = season, number
+	}
+	episode.placed = true
+	return episode
+}
+
 // shokoAniDBEpisode places a VFS episode in its AniDB anime. A regular season
 // holds the anime's regular episodes under their AniDB numbers. Season zero
 // holds the group's extras; only specials have an AniDB episode, numbered
@@ -76,6 +106,10 @@ type shokoEpisode struct {
 	// anime is the AniDB anime the item's VFS links name, or "" for an item
 	// outside the Shoko VFS.
 	anime string
+	// season and number are where the links place the episode in the VFS,
+	// when placed is true.
+	season, number int
+	placed         bool
 }
 
 // shokoLookup reads an episode item's files from Silo.
@@ -142,7 +176,7 @@ func (s *server) exportShokoLookup(auth *pluginv1.WatchSyncAuthenticatedContext)
 		if !found {
 			return shokoEpisode{}, errShokoItemMissing
 		}
-		episode := shokoEpisode{anime: shokoAnime(names)}
+		episode := shokoLink(names)
 		cache.put(key, episode)
 		return episode, nil
 	}
@@ -220,7 +254,9 @@ func isShokoEpisodeEvent(event *pluginv1.WatchSyncEvent) bool {
 
 // mappedEventTargets resolves an event to AniList entries, reading a verified
 // connection's episode files first. A Shoko VFS episode maps only through its
-// AniDB anime; any other item keeps the TVDB, TMDB and IMDb mapping.
+// AniDB anime, at the season and episode its link names give, since Silo may
+// number the show in another order; any other item keeps the TVDB, TMDB and
+// IMDb mapping.
 func mappedEventTargets(ctx context.Context, dataset mapping.Catalog, event *pluginv1.WatchSyncEvent, result *pluginv1.WatchSyncApplyResult, shoko shokoLookup) (map[int]int, *pluginv1.WatchSyncApplyResult) {
 	if shoko == nil || !isShokoEpisodeEvent(event) {
 		return mappedTargets(ctx, dataset, event, result)
@@ -237,6 +273,9 @@ func mappedEventTargets(ctx context.Context, dataset mapping.Catalog, event *plu
 	}
 	media := event.GetMedia()
 	season, number := int(media.GetSeasonNumber()), int(media.GetEpisodeNumber())
+	if episode.placed {
+		season, number = episode.season, episode.number
+	}
 	targets, err := shokoTargets(ctx, dataset, episode.anime, season, number)
 	if err != nil {
 		var mappingErr *mapping.TemporaryError
