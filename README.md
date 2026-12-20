@@ -2,7 +2,7 @@
 
 Syncs anime watch progress and movie ratings from Silo to AniList, and imports mapped AniList watch history and movie ratings into Silo.
 
-Part of [Crowquillx Silo Plugins](https://github.com/crowquillx/crowquillx-silo-plugins#install). Supports Linux amd64, Linux arm64 and macOS arm64. Requires a Silo server from September 24, 2026 or later; per-profile settings need one from October 12, 2026 or later.
+Part of [Crowquillx Silo Plugins](https://github.com/crowquillx/crowquillx-silo-plugins#install). Supports Linux amd64, Linux arm64 and macOS arm64. Requires a Silo server from September 24, 2026 or later; per-profile settings need one from October 12, 2026 or later, and mapping Shoko VFS episodes with **AniList with Silo watched check** needs one from November 6, 2026 or later.
 
 ## Install
 
