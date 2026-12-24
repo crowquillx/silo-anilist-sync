@@ -13,8 +13,6 @@ import (
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/crowquillx/silo-anilist-sync/anilist"
 	"github.com/crowquillx/silo-anilist-sync/mapping"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -26,6 +24,10 @@ const (
 	// observes one stable list snapshot; a full traversal pages through
 	// Silo's host one batch at a time and can outlive short TTLs.
 	importCacheTTL = 30 * time.Minute
+	// preparedGrace is how long a finished traversal's expansion is kept, so
+	// a retried last page is answered from the same one. It is as long as
+	// Silo waits for one call.
+	preparedGrace = 2 * time.Minute
 	// maxCachedLists bounds the accounts whose lists are kept at once.
 	maxCachedLists = 8
 	// pageTokenPrefix starts a page token that names its list snapshot.
@@ -113,32 +115,32 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 	prepared, err := s.importCache().prepare(ctx, key, func(dataset mapping.Catalog) *preparedImport {
 		if ratings {
 			states := ratingStates(snapshot.entries, dataset)
-			return &preparedImport{states: states, summary: importSummary{full: true, entries: len(snapshot.entries), ratings: len(states)}}
+			return &preparedImport{states: states, summary: importSummary{full: true, entries: len(snapshot.entries), ratings: states.len()}}
 		}
 		entries := snapshot.entries
 		if incremental {
 			entries = entriesChangedSince(entries, time.Unix(key.sinceUnix, 0))
 		}
-		states, unmapped, shokoSkipped := remoteStatesWithShoko(entries, dataset, shokoShows)
+		states, unmapped, shokoSkipped := watchedStates(entries, dataset, shokoShows)
 		return &preparedImport{states: states, summary: importSummary{
-			full: !incremental, entries: len(entries), states: len(states), unmapped: unmapped, shokoSkipped: shokoSkipped,
+			full: !incremental, entries: len(entries), states: states.len(), unmapped: unmapped, shokoSkipped: shokoSkipped,
 		}}
 	}, s.mappings)
 	if err != nil {
 		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: s.callFault(ctx, auth, userID, err)}, nil
 	}
-	items := prepared.states
-	if offset > len(items) {
+	total := prepared.states.len()
+	if offset > total {
 		return &pluginv1.WatchSyncListRemoteStateResponse{
 			Fault: invalidRequestFault(errors.New("remote state page token is out of range")),
 		}, nil
 	}
-	end := min(len(items), offset+pageSize)
+	end := min(total, offset+pageSize)
 	response := &pluginv1.WatchSyncListRemoteStateResponse{
-		Items:            cloneRemoteStates(items[offset:end]),
+		Items:            prepared.states.page(offset, end),
 		CompleteSnapshot: !incremental,
 	}
-	if end < len(items) {
+	if end < total {
 		response.NextPageToken = formatPageToken(snapshot.fetchedAt, end)
 		return response, nil
 	}
@@ -151,6 +153,7 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 		response.Warnings = append(unmappedWarnings(prepared.summary.unmapped), shokoSkippedWarnings(prepared.summary.shokoSkipped)...)
 	}
 	s.status.recordImport(ctx, userID, prepared.summary, ratings)
+	s.importCache().finished(prepared)
 	return response, nil
 }
 
@@ -187,7 +190,9 @@ func entriesChangedSince(entries []anilist.ListEntry, since time.Time) []anilist
 	if since.IsZero() {
 		return entries
 	}
-	filtered := make([]anilist.ListEntry, 0, len(entries))
+	// The expansion keeps the result, so it must not reserve the whole
+	// list's size for a few changed entries.
+	var filtered []anilist.ListEntry
 	for _, entry := range entries {
 		if int64(entry.UpdatedAt) >= since.Unix() {
 			filtered = append(filtered, entry)
@@ -253,38 +258,27 @@ func formatPageToken(snapshotAt time.Time, offset int) string {
 	return fmt.Sprintf("%s%d:%d", pageTokenPrefix, snapshotAt.Unix(), offset)
 }
 
-// remoteStates expands list progress into mapped episodes and movies. It also
-// returns the watched entries that no mapping covers.
-func remoteStates(entries []anilist.ListEntry, dataset mapping.Catalog) ([]*pluginv1.WatchSyncRemoteState, []anilist.ListEntry) {
-	states, unmapped, _ := remoteStatesWithShoko(entries, dataset, nil)
-	return states, unmapped
-}
-
-// remoteStatesWithShoko is remoteStates for a profile whose Shoko VFS shows
-// are known. A TVDB, TMDB or IMDb state for a VFS show is dropped, because
-// the show's seasons follow the Shoko group. The entry's AniDB episodes are
-// emitted instead, naming each VFS episode by its own external IDs, or, for
-// a VFS anime's episode Silo shows no IDs for, by the TVDB episode ID animap
-// gives that AniDB episode. It also returns how many entries were left with
-// no state because only VFS shows matched their TVDB, TMDB or IMDb mappings.
-// A nil index changes nothing.
-func remoteStatesWithShoko(entries []anilist.ListEntry, dataset mapping.Catalog, shows *shokoIndex) ([]*pluginv1.WatchSyncRemoteState, []anilist.ListEntry, int) {
-	var states []*pluginv1.WatchSyncRemoteState
+// watchedStates expands list progress into mapped episodes and movies. It
+// also returns the watched entries that no mapping covers.
+//
+// shows are the profile's Shoko VFS shows, if known. A TVDB, TMDB or IMDb
+// state for a VFS show is dropped, because the show's seasons follow the
+// Shoko group. The entry's AniDB episodes are emitted instead, naming each
+// VFS episode by its own external IDs, or, for a VFS anime's episode Silo
+// shows no IDs for, by the TVDB episode ID animap gives that AniDB episode.
+// It also returns how many entries were left with no state because only VFS
+// shows matched their TVDB, TMDB or IMDb mappings. A nil index changes
+// nothing.
+func watchedStates(entries []anilist.ListEntry, dataset mapping.Catalog, shows *shokoIndex) (*packedStates, []anilist.ListEntry, int) {
+	states := &packedStates{entries: entries}
 	var unmapped []anilist.ListEntry
 	skipped := 0
-	for _, entry := range entries {
+	for index, entry := range entries {
 		progress := entry.CompletedProgress()
 		if progress < 1 || entry.Media.ID < 1 || entry.ID < 1 {
 			continue
 		}
-		// Silo's host silently drops watched states without a timestamp, so
-		// surface AniList's entry-level update time as the last play. AniList
-		// has no per-episode dates; this is when the user last marked progress.
-		watched := &pluginv1.WatchSyncRemoteWatchedState{PlayCount: 1}
-		if entry.UpdatedAt > 0 {
-			watched.LastWatchedAt = timestamppb.New(time.Unix(int64(entry.UpdatedAt), 0).UTC())
-		}
-		var entryStates []*pluginv1.WatchSyncRemoteState
+		first := states.len()
 		// named holds the TVDB episodes named by their episode ID, so the
 		// same episode is not also sent by its show and number.
 		var named map[[3]string]struct{}
@@ -306,11 +300,11 @@ func remoteStatesWithShoko(entries []anilist.ListEntry, dataset mapping.Catalog,
 					continue
 				}
 				seen[episode.contentID] = struct{}{}
-				entryStates = append(entryStates, shokoEpisodeState(entry.ID, entry.PreferredTitle(), key, episode, watched))
+				states.addShoko(index, key, episode.ids)
 			}
 		}
 		sources := dataset.Reverse(entry.Media.ID, progress)
-		if len(sources) == 0 && len(entryStates) == 0 {
+		if len(sources) == 0 && states.len() == first {
 			unmapped = append(unmapped, entry)
 			continue
 		}
@@ -331,14 +325,11 @@ func remoteStatesWithShoko(entries []anilist.ListEntry, dataset mapping.Catalog,
 			if _, dup := named[[3]string{source.ExternalIDs["tvdb"], strconv.Itoa(source.Season), strconv.Itoa(source.Episode)}]; dup && !source.Movie {
 				continue
 			}
-			state := &pluginv1.WatchSyncRemoteState{Watched: watched}
-			state.ProviderItemKey, state.Media = sourceIdentity(entry, source)
-			entryStates = append(entryStates, state)
+			states.addSource(index, source, false)
 		}
-		if dropped && len(entryStates) == 0 {
+		if dropped && states.len() == first {
 			skipped++
 		}
-		states = append(states, entryStates...)
 	}
 	return states, unmapped, skipped
 }
@@ -355,40 +346,13 @@ func shokoSkippedWarnings(skipped int) []string {
 	return nil
 }
 
-// sourceIdentity is the provider key and Silo media identity of one mapped
-// source of a list entry.
-func sourceIdentity(entry anilist.ListEntry, source mapping.MediaSource) (string, *pluginv1.WatchSyncMedia) {
-	externalIDs := make(map[string]string, len(source.ExternalIDs)+1)
-	for provider, id := range source.ExternalIDs {
-		externalIDs[provider] = id
-	}
-	externalIDs["anilist"] = strconv.Itoa(entry.Media.ID)
-	media := &pluginv1.WatchSyncMedia{
-		Title: entry.PreferredTitle(),
-		Year:  int32(entry.Media.StartDate.Year),
-	}
-	if source.Movie {
-		media.MediaType = pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE
-		media.ExternalIds = externalIDs
-		return fmt.Sprintf("anilist:%d:movie", entry.ID), media
-	}
-	media.MediaType = pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE
-	media.SeriesTitle = entry.PreferredTitle()
-	media.SeriesYear = int32(entry.Media.StartDate.Year)
-	media.SeriesExternalIds = externalIDs
-	media.SeasonNumber = int32(source.Season)
-	media.EpisodeNumber = int32(source.Episode)
-	return fmt.Sprintf("anilist:%d:s%d:e%d", entry.ID, source.Season, source.Episode), media
-}
-
 // ratingStates lists scored entries that map to exactly one movie. Series
 // ratings are not synced: one Silo series usually spans several AniList
 // entries, so no single score belongs to it.
-func ratingStates(entries []anilist.ListEntry, dataset mapping.Catalog) []*pluginv1.WatchSyncRemoteState {
-	var states []*pluginv1.WatchSyncRemoteState
-	for _, entry := range entries {
-		rating := anilist.RatingFromScore(entry.Score)
-		if rating == 0 || entry.Media.ID < 1 || entry.ID < 1 {
+func ratingStates(entries []anilist.ListEntry, dataset mapping.Catalog) *packedStates {
+	states := &packedStates{entries: entries}
+	for index, entry := range entries {
+		if anilist.RatingFromScore(entry.Score) == 0 || entry.Media.ID < 1 || entry.ID < 1 {
 			continue
 		}
 		var movies []mapping.MediaSource
@@ -403,12 +367,7 @@ func ratingStates(entries []anilist.ListEntry, dataset mapping.Catalog) []*plugi
 		if len(movies) != 1 || (hasShow && entry.Media.Format != "MOVIE") {
 			continue
 		}
-		state := &pluginv1.WatchSyncRemoteState{Rating: &pluginv1.WatchSyncRemoteRatingState{Rating: int32(rating)}}
-		if entry.UpdatedAt > 0 {
-			state.Rating.RatedAt = timestamppb.New(time.Unix(int64(entry.UpdatedAt), 0).UTC())
-		}
-		state.ProviderItemKey, state.Media = sourceIdentity(entry, movies[0])
-		states = append(states, state)
+		states.addSource(index, movies[0], true)
 	}
 	return states
 }
@@ -449,26 +408,19 @@ func unmappedWarnings(unmapped []anilist.ListEntry) []string {
 	return []string{warning + titles + ending(named)}
 }
 
-func cloneRemoteStates(states []*pluginv1.WatchSyncRemoteState) []*pluginv1.WatchSyncRemoteState {
-	if len(states) == 0 {
-		return nil
-	}
-	cloned := make([]*pluginv1.WatchSyncRemoteState, len(states))
-	for index, state := range states {
-		cloned[index] = proto.Clone(state).(*pluginv1.WatchSyncRemoteState)
-	}
-	return cloned
-}
-
 // importCache keeps recently fetched AniList lists, one per account, so a
 // multi-page traversal costs a single AniList request and every page sees one
 // stable snapshot. Several accounts can import at once without evicting each
-// other's snapshot mid-traversal. Failures are never cached.
+// other's snapshot mid-traversal. Failures are never cached. One timer for
+// all accounts drops a list with its expansions when it expires, and an
+// expansion soon after its traversal ends.
 type importCache struct {
 	mu       sync.Mutex
 	lists    map[int]*listSnapshot
 	fetching map[int]*sync.Mutex
 	prepared map[preparedSlot]*preparedImport
+	// release runs releaseUnused when the next thing can be dropped.
+	release *time.Timer
 	// preparedMu serializes mapping expansion, which is CPU-heavy, so
 	// concurrent pages of one traversal never repeat it.
 	preparedMu sync.Mutex
@@ -498,8 +450,11 @@ type preparedKey struct {
 
 type preparedImport struct {
 	key     preparedKey
-	states  []*pluginv1.WatchSyncRemoteState
+	states  *packedStates
 	summary importSummary
+	// finishedAt is when the last page was served, or zero when another page
+	// was served since. importCache.mu guards it.
+	finishedAt time.Time
 }
 
 func newImportCache() *importCache {
@@ -544,6 +499,7 @@ func (c *importCache) list(ctx context.Context, client *anilist.Client, userID i
 	delete(c.prepared, preparedSlot{userID, false})
 	delete(c.prepared, preparedSlot{userID, true})
 	c.evictLocked()
+	c.scheduleReleaseLocked()
 	return snapshot, nil
 }
 
@@ -564,9 +520,7 @@ func (c *importCache) evictLocked() {
 				oldest = userID
 			}
 		}
-		delete(c.lists, oldest)
-		delete(c.prepared, preparedSlot{oldest, false})
-		delete(c.prepared, preparedSlot{oldest, true})
+		c.dropLocked(oldest)
 	}
 }
 
@@ -578,10 +532,12 @@ func (c *importCache) prepare(ctx context.Context, key preparedKey, build func(m
 	slot := preparedSlot{key.userID, key.ratings}
 	c.mu.Lock()
 	cached := c.prepared[slot]
-	c.mu.Unlock()
 	if cached != nil && cached.key == key {
+		cached.finishedAt = time.Time{}
+		c.mu.Unlock()
 		return cached, nil
 	}
+	c.mu.Unlock()
 	dataset, err := mappings.Dataset(ctx)
 	if err != nil {
 		return nil, err
@@ -594,7 +550,70 @@ func (c *importCache) prepare(ctx context.Context, key preparedKey, build func(m
 	prepared := build(dataset)
 	prepared.key = key
 	c.mu.Lock()
-	c.prepared[slot] = prepared
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	// An expansion is kept only beside its list, so both are dropped
+	// together. Without the list no later page can ask for it.
+	if snapshot := c.lists[key.userID]; snapshot != nil && snapshot.fetchedAt.Equal(key.snapshotAt) {
+		c.prepared[slot] = prepared
+	}
 	return prepared, nil
+}
+
+// finished notes that a traversal's last page was served, so its expansion
+// is dropped after preparedGrace unless another page asks for it.
+func (c *importCache) finished(prepared *preparedImport) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prepared.finishedAt = time.Now()
+	c.scheduleReleaseLocked()
+}
+
+// releaseUnused drops expired lists with their expansions, and the
+// expansions of finished traversals.
+func (c *importCache) releaseUnused() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for userID := range c.lists {
+		if c.freshLocked(userID) == nil {
+			c.dropLocked(userID)
+		}
+	}
+	for slot, prepared := range c.prepared {
+		if !prepared.finishedAt.IsZero() && time.Since(prepared.finishedAt) >= preparedGrace {
+			delete(c.prepared, slot)
+		}
+	}
+	c.scheduleReleaseLocked()
+}
+
+// scheduleReleaseLocked sets the timer for the next list or expansion that
+// can be dropped, and leaves none running when nothing is kept.
+func (c *importCache) scheduleReleaseLocked() {
+	if c.release != nil {
+		c.release.Stop()
+		c.release = nil
+	}
+	var next time.Time
+	consider := func(at time.Time) {
+		if next.IsZero() || at.Before(next) {
+			next = at
+		}
+	}
+	for _, snapshot := range c.lists {
+		consider(snapshot.fetchedAt.Add(importCacheTTL))
+	}
+	for _, prepared := range c.prepared {
+		if !prepared.finishedAt.IsZero() {
+			consider(prepared.finishedAt.Add(preparedGrace))
+		}
+	}
+	if !next.IsZero() {
+		c.release = time.AfterFunc(time.Until(next), c.releaseUnused)
+	}
+}
+
+func (c *importCache) dropLocked(userID int) {
+	delete(c.lists, userID)
+	delete(c.prepared, preparedSlot{userID, false})
+	delete(c.prepared, preparedSlot{userID, true})
 }
