@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"log/slog"
 	"sort"
 	"strings"
@@ -438,8 +439,13 @@ func (c *shokoIndexCache) get(ctx context.Context, key string, read func(context
 		c.evictLocked()
 		entry = &shokoIndexEntry{}
 		if c.dir != "" {
-			// No usable file is the same as no index: a reading starts.
-			entry.index, _ = loadShokoIndex(c.dir, key, now)
+			// No usable file is the same as no index: a reading starts. An
+			// absent or outdated file is normal, a damaged one is not.
+			var err error
+			entry.index, err = loadShokoIndex(c.dir, key, now)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, errShokoIndexOutdated) {
+				slog.Warn("the saved Shoko episode index could not be used, so the catalog is read again", "error", err)
+			}
 		}
 		c.entries[key] = entry
 	}

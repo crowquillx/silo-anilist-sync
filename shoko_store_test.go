@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -131,9 +133,16 @@ func TestUnusableSavedShokoIndexIsRefused(t *testing.T) {
 			}
 			cache := newShokoIndexCache()
 			cache.dir, cache.now = dir, func() time.Time { return now }
+			logged := captureLog(t)
 			failure := errors.New("read again")
 			if index, err := cache.get(context.Background(), "key", func(context.Context) (*shokoIndex, error) { return nil, failure }); index != nil || err != failure {
 				t.Fatalf("index=%v err=%v", index, err)
+			}
+			// Only a damaged file is worth a warning, without naming the
+			// connection.
+			normal := name == "missing" || name == "other version" || name == "future" || name == "expired" || name == "no build time"
+			if (logged.Len() == 0) != normal || strings.Contains(logged.String(), hex.EncodeToString([]byte("key"))) {
+				t.Fatalf("logged %q", logged)
 			}
 		})
 	}
@@ -149,6 +158,32 @@ func TestUnusableSavedShokoIndexIsRefused(t *testing.T) {
 			t.Fatalf("index=%v err=%v", index, err)
 		}
 	})
+}
+
+// captureLog collects what the test logs.
+func captureLog(t *testing.T) *bytes.Buffer {
+	var logged bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &logged
+}
+
+func TestUnreadableSavedShokoIndexIsLoggedWithoutItsPath(t *testing.T) {
+	dir := t.TempDir()
+	// A directory in the file's place cannot be read as a file.
+	if err := os.Mkdir(shokoIndexPath(dir, "key"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logged := captureLog(t)
+	cache := newShokoIndexCache()
+	cache.dir = dir
+	if index, err := cache.get(context.Background(), "key", func(context.Context) (*shokoIndex, error) { return nil, errors.New("read again") }); index != nil || err == nil {
+		t.Fatalf("index=%v err=%v", index, err)
+	}
+	if !strings.Contains(logged.String(), "could not be used") || strings.Contains(logged.String(), dir) || strings.Contains(logged.String(), hex.EncodeToString([]byte("key"))) {
+		t.Fatalf("logged %q", logged)
+	}
 }
 
 func TestShokoIndexWorksWithoutAStateDirectory(t *testing.T) {
@@ -200,6 +235,77 @@ func TestSavedShokoIndexesAreBounded(t *testing.T) {
 	// The new index and the seven newest others, a file being written, animap.
 	if len(left) != maxShokoIndexes+2 || !left[filepath.Base(shokoIndexPath(dir, "key"))] || !left[shokoIndexFilePrefix+"new.tmp"] || !left["animap.json"] || left[shokoIndexFilePrefix+"7.json"] {
 		t.Fatalf("left: %v", left)
+	}
+}
+
+func TestPruningAtStartKeepsFreshIndexes(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	write := func(path string, age time.Duration) {
+		t.Helper()
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, now.Add(-age), now.Add(-age)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := filepath.Join(dir, shokoIndexFilePrefix+"old.json")
+	unfinished := filepath.Join(dir, shokoIndexFilePrefix+"new.tmp")
+	write(old, shokoIndexUsable)
+	write(unfinished, time.Minute)
+	if err := saveShokoIndex(dir, "other", sampleShokoIndex(now), now); err != nil {
+		t.Fatal(err)
+	}
+	write(old, shokoIndexUsable)
+	pruneShokoIndexes(dir, now)
+	if _, err := os.Stat(old); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the old file is still there: %v", err)
+	}
+	if _, err := os.Stat(unfinished); err != nil {
+		t.Error(err)
+	}
+	if _, err := loadShokoIndex(dir, "other", now); err != nil {
+		t.Error(err)
+	}
+	// Without a state directory, the working directory is left alone.
+	t.Chdir(dir)
+	write(old, shokoIndexUsable)
+	pruneShokoIndexes("", now)
+	if _, err := os.Stat(old); err != nil {
+		t.Error(err)
+	}
+}
+
+// Pruning must not find a file old, and remove it after a save replaced it.
+func TestSavingAndPruningTakeTurns(t *testing.T) {
+	now := time.Now()
+	for name, run := range map[string]func(dir string) error{
+		"save":  func(dir string) error { return saveShokoIndex(dir, "key", sampleShokoIndex(now), now) },
+		"prune": func(dir string) error { pruneShokoIndexes(dir, now); return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := shokoIndexPath(dir, "key")
+			if err := os.WriteFile(path, []byte("expired"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(path, now.Add(-shokoIndexUsable), now.Add(-shokoIndexUsable)); err != nil {
+				t.Fatal(err)
+			}
+			shokoFilesMu.Lock()
+			done := make(chan error, 1)
+			go func() { done <- run(dir) }()
+			time.Sleep(20 * time.Millisecond)
+			data, err := os.ReadFile(path)
+			shokoFilesMu.Unlock()
+			if err != nil || string(data) != "expired" {
+				t.Errorf("changed out of turn: %q, err=%v", data, err)
+			}
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 

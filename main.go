@@ -279,6 +279,7 @@ func main() {
 	// Until Silo sends the settings, animap uses its defaults.
 	srv.mappings.ConfigureAnimap(mapping.DefaultAnimapURL, pluginStateDir(pluginID))
 	go srv.startAnimapWithoutConfigure()
+	go pruneShokoIndexes(pluginStateDir(pluginID), time.Now())
 	authorization := device.NewService()
 	authorization.OnAuthorized = srv.onAuthorized
 	sdkruntime.ServeManifestWithOptions(manifestJSON, version,
