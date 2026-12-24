@@ -55,12 +55,12 @@ func packedShokoFixture(t *testing.T) ([]anilist.ListEntry, mapping.Catalog, *sh
 		packedTestEntry(5, 46, "TV", 1, 300), // unmapped
 		packedTestEntry(6, 44, "TV", 0, 400), // not started
 	}
-	dataset, err := mapping.Catalog{AniBridge: mapping.Dataset{
+	dataset, err := mapping.Catalog{AniBridge: mapping.NewDataset(mapping.Descriptors{
 		"tvdb_show:100:s1": {"anilist:43": {"1-12": "1-12"}},
 		"tvdb_show:200:s2": {"anilist:44": {"1-12": "1-12"}},
 		"tmdb_show:201:s2": {"anilist:44": {"1-1": "1-1"}},
 		"tmdb_movie:500":   {"anilist:45": {}},
-	}}.WithAnimap(strings.NewReader(`{"version":2,` +
+	})}.WithAnimap(strings.NewReader(`{"version":2,` +
 		`"generated_at":"2026-12-07T09:10:22Z","sources":{},"attribution":{"license":"ODbL-1.0"},"anime":[` +
 		`{"anidb_id":24,"tvdb_id":300,"last":{"regular":2,"special":1},"episodes":[` +
 		`{"kind":"regular","start":1,"end":2,"tvdb":[{"season":1,"episode":1,"episode_ids":[24001,24002]}]},` +
