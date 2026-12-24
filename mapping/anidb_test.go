@@ -7,14 +7,15 @@ import (
 )
 
 func TestReverseAniDBListsCompletedAniDBEpisodes(t *testing.T) {
-	catalog := Catalog{AniBridge: Dataset{
+	descriptors := Descriptors{
 		"anidb:23:R":       {"anilist:42": {"1-12": "1-12"}},
 		"anidb:24:R":       {"anilist:42": {"1-2": "13-14"}},
 		"anidb:23:S":       {"anilist:42": {}},
 		"anidb:23:O":       {"anilist:42": {"1": "1"}},
 		"tvdb_show:100:s1": {"anilist:42": {"1-14": "1-14"}},
 		"anidb:99:R":       {"anilist:7": {"1-12": "1-12"}},
-	}}
+	}
+	catalog := Catalog{AniBridge: NewDataset(descriptors)}
 	got := catalog.ReverseAniDB(42, 13)
 	want := []AniDBSource{}
 	for episode := 1; episode <= 12; episode++ {
@@ -27,10 +28,8 @@ func TestReverseAniDBListsCompletedAniDBEpisodes(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ReverseAniDB = %v\nwant %v", got, want)
 	}
-	indexed := catalog
-	indexed.reverse = catalog.AniBridge.BuildReverseIndex()
-	if !reflect.DeepEqual(indexed.ReverseAniDB(42, 13), want) {
-		t.Fatal("indexed lookup differs")
+	if !reflect.DeepEqual(descriptors.reverseAniDB(42, 13), want) {
+		t.Fatal("indexed lookup differs from a scan")
 	}
 	if catalog.ReverseAniDB(42, 0) != nil || catalog.ReverseAniDB(0, 3) != nil {
 		t.Fatal("empty progress mapped")
@@ -38,10 +37,10 @@ func TestReverseAniDBListsCompletedAniDBEpisodes(t *testing.T) {
 }
 
 func TestResolveAniDBMapsRegularEpisodesAndSpecials(t *testing.T) {
-	catalog := Catalog{AniBridge: Dataset{
+	catalog := Catalog{AniBridge: NewDataset(Descriptors{
 		"anidb:23:R": {"anilist:30": {"1-12": "1-12"}},
 		"anidb:23:S": {"anilist:31": {"1-2": "1-2"}},
-	}}
+	})}
 	for _, tc := range []struct {
 		scope   string
 		episode int

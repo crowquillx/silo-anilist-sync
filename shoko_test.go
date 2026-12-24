@@ -477,13 +477,13 @@ func TestRemoteStatesForShokoShowsUseAniDBEpisodes(t *testing.T) {
 	plain := anilist.ListEntry{ID: 11, Status: "CURRENT", Progress: 1}
 	plain.Media.ID = 44
 	plain.Media.Format = "TV"
-	dataset := mapping.Catalog{AniBridge: mapping.Dataset{
+	dataset := mapping.Catalog{AniBridge: mapping.NewDataset(mapping.Descriptors{
 		// AniList 42 is AniDB 24, Shoko's season 2, which TVDB numbers as
 		// season 1 of show 100.
 		"anidb:24:R":       {"anilist:42": {"1-12": "1-12"}},
 		"tvdb_show:100:s1": {"anilist:42": {"1-12": "1-12"}, "anilist:43": {"1-12": "1-12"}},
 		"tvdb_show:200:s1": {"anilist:44": {"1-12": "1-12"}},
-	}}
+	})}
 	states, unmapped, skipped := remoteStatesWithShoko([]anilist.ListEntry{vfsEntry, onlyTVDB, plain}, dataset, index)
 	if len(unmapped) != 0 || skipped != 1 {
 		t.Fatalf("unmapped=%d skipped=%d", len(unmapped), skipped)
@@ -525,7 +525,7 @@ func TestRemoteStatesForShokoShowsNameEpisodesByAnimapTVDBIDs(t *testing.T) {
 	entry := anilist.ListEntry{ID: 9, Status: "CURRENT", Progress: 3}
 	entry.Media.ID = 42
 	entry.Media.Format = "TV"
-	dataset, err := mapping.Catalog{AniBridge: mapping.Dataset{}}.WithAnimap(strings.NewReader(`{"version":2,` +
+	dataset, err := mapping.Catalog{AniBridge: mapping.NewDataset(mapping.Descriptors{})}.WithAnimap(strings.NewReader(`{"version":2,` +
 		`"generated_at":"2026-12-07T09:10:22Z","sources":{},"attribution":{"license":"ODbL-1.0"},"anime":[` +
 		`{"anidb_id":24,"tvdb_id":300,"last":{"regular":12},"episodes":[` +
 		`{"kind":"regular","start":1,"end":12,"tvdb":[{"season":1,"episode":1,"episode_ids":[24001,24002,24003,24004,24005,24006,24007,24008,24009,24010,24011,24012]}]}]}],` +
