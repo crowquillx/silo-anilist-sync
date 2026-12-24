@@ -12,8 +12,6 @@ type Target struct {
 	Episode   int
 }
 
-type Dataset map[string]map[string]map[string]string
-
 type MediaSource struct {
 	Movie       bool
 	Season      int
@@ -36,68 +34,30 @@ type sourceCandidate struct {
 // Mapping rows that cannot be parsed (or carry a zero ratio, meaning they
 // never imply source progress) are skipped: the dataset is a daily-generated
 // third-party artifact, so one corrupt row must not fail the whole import.
-func (d Dataset) Reverse(anilistID, progress int) []MediaSource {
+//
+// Where AniBridge gives an episode or movie several IDs of one provider, such
+// as two IMDb IDs for one film, the preferred source keeps its own ID and any
+// other provider the one whose descriptor sorts first as text.
+func (d *Dataset) Reverse(anilistID, progress int) []MediaSource {
 	if anilistID < 1 || progress < 1 {
 		return nil
 	}
-	descriptors := make([]string, 0)
-	targetDescriptor := "anilist:" + strconv.Itoa(anilistID)
-	for descriptor, targets := range d {
-		if _, ok := targets[targetDescriptor]; ok {
-			descriptors = append(descriptors, descriptor)
-		}
-	}
-	return d.reverseFrom(descriptors, anilistID, progress)
-}
-
-// ReverseIndex lists, for each AniList descriptor, the source descriptors
-// that map to it. Building it once per dataset turns each reverse lookup into
-// a few map reads instead of a scan of the whole dataset.
-type ReverseIndex map[string][]string
-
-// BuildReverseIndex indexes every AniList target in the dataset.
-func (d Dataset) BuildReverseIndex() ReverseIndex {
-	index := make(ReverseIndex)
-	for descriptor, targets := range d {
-		for target := range targets {
-			if strings.HasPrefix(target, "anilist:") {
-				index[target] = append(index[target], descriptor)
-			}
-		}
-	}
-	return index
-}
-
-// ReverseIndexed is Reverse using a prebuilt index of this dataset.
-func (d Dataset) ReverseIndexed(index ReverseIndex, anilistID, progress int) []MediaSource {
-	if anilistID < 1 || progress < 1 {
-		return nil
-	}
-	return d.reverseFrom(index["anilist:"+strconv.Itoa(anilistID)], anilistID, progress)
-}
-
-func (d Dataset) reverseFrom(descriptors []string, anilistID, progress int) []MediaSource {
-	targetDescriptor := "anilist:" + strconv.Itoa(anilistID)
 	var candidates []sourceCandidate
-	for _, descriptor := range descriptors {
-		ranges, ok := d[descriptor][targetDescriptor]
-		if !ok {
-			continue
-		}
+	d.sources(anilistID, func(descriptor string, ranges map[string]string) {
 		source, ok := parseSourceCandidate(descriptor)
 		if !ok {
-			continue
+			return
 		}
 		if source.movie {
 			candidates = append(candidates, source)
-			continue
+			return
 		}
 		for _, episode := range completedSourceEpisodes(ranges, progress) {
 			candidate := source
 			candidate.episode = episode
 			candidates = append(candidates, candidate)
 		}
-	}
+	})
 	return preferredMediaSources(candidates)
 }
 
@@ -278,7 +238,7 @@ func sourceProviderPriority(provider string, movie bool) int {
 	return len(order)
 }
 
-func (d Dataset) Resolve(provider, id string, season, episode int) ([]Target, error) {
+func (d *Dataset) Resolve(provider, id string, season, episode int) ([]Target, error) {
 	descriptor := sourceDescriptor(provider, id, season)
 	if descriptor == "" {
 		return nil, nil
@@ -286,7 +246,7 @@ func (d Dataset) Resolve(provider, id string, season, episode int) ([]Target, er
 	return d.resolveDescriptor(descriptor, episode)
 }
 
-func (d Dataset) resolveAniDB(id, scope string, episode int) ([]Target, error) {
+func (d *Dataset) resolveAniDB(id, scope string, episode int) ([]Target, error) {
 	id = strings.TrimSpace(id)
 	scope = strings.ToUpper(strings.TrimSpace(scope))
 	if id == "" || (scope != "R" && scope != "S") {
@@ -295,23 +255,16 @@ func (d Dataset) resolveAniDB(id, scope string, episode int) ([]Target, error) {
 	return d.resolveDescriptor(fmt.Sprintf("anidb:%s:%s", id, scope), episode)
 }
 
-func (d Dataset) resolveDescriptor(descriptor string, episode int) ([]Target, error) {
-	targets := d[descriptor]
+func (d *Dataset) resolveDescriptor(descriptor string, episode int) ([]Target, error) {
+	targets := d.targets(descriptor)
 	out := make([]Target, 0, len(targets))
-	for targetDescriptor, ranges := range targets {
-		if !strings.HasPrefix(targetDescriptor, "anilist:") {
-			continue
-		}
-		anilistID, err := strconv.Atoi(strings.TrimPrefix(targetDescriptor, "anilist:"))
+	for _, target := range targets {
+		mapped, ok, err := mapEpisode(d.ranges[target.ranges], episode)
 		if err != nil {
-			continue
-		}
-		mapped, ok, err := mapEpisode(ranges, episode)
-		if err != nil {
-			return nil, fmt.Errorf("map %s to %s: %w", descriptor, targetDescriptor, err)
+			return nil, fmt.Errorf("map %s to anilist:%d: %w", descriptor, target.anilist, err)
 		}
 		if ok {
-			out = append(out, Target{AniListID: anilistID, Episode: mapped})
+			out = append(out, Target{AniListID: int(target.anilist), Episode: mapped})
 		}
 	}
 	return out, nil

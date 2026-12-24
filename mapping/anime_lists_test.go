@@ -19,9 +19,9 @@ func TestCatalogFallsBackThroughAnimeLists(t *testing.T) {
 		t.Fatal(err)
 	}
 	catalog := Catalog{
-		AniBridge: Dataset{
+		AniBridge: NewDataset(Descriptors{
 			"anidb:23:R": {"anilist:1": {"1-26": "1-26"}},
-		},
+		}),
 		AnimeLists: animeLists,
 	}
 
@@ -43,10 +43,10 @@ func TestCatalogPrefersAniBridgeDirectMapping(t *testing.T) {
 		t.Fatal(err)
 	}
 	catalog := Catalog{
-		AniBridge: Dataset{
+		AniBridge: NewDataset(Descriptors{
 			"tvdb_show:76885:s1": {"anilist:2": {"1-26": "1-26"}},
 			"anidb:23:R":         {"anilist:1": {"1-26": "1-26"}},
-		},
+		}),
 		AnimeLists: animeLists,
 	}
 
@@ -68,10 +68,10 @@ func TestCatalogFallsBackWhenDirectAniBridgeMappingIsInvalid(t *testing.T) {
 		t.Fatal(err)
 	}
 	catalog := Catalog{
-		AniBridge: Dataset{
+		AniBridge: NewDataset(Descriptors{
 			"tvdb_show:76885:s1": {"anilist:2": {"invalid": "1"}},
 			"anidb:23:R":         {"anilist:1": {"1-26": "1-26"}},
-		},
+		}),
 		AnimeLists: animeLists,
 	}
 
@@ -87,9 +87,9 @@ func TestCatalogFallsBackWhenDirectAniBridgeMappingIsInvalid(t *testing.T) {
 func TestCatalogReportsUnavailableFallbackOnlyForDirectMiss(t *testing.T) {
 	fallbackErr := errors.New("Anime-Lists offline")
 	catalog := Catalog{
-		AniBridge: Dataset{
+		AniBridge: NewDataset(Descriptors{
 			"tvdb_show:1:s1": {"anilist:10": {"1": "1"}},
-		},
+		}),
 		animeListErr: fallbackErr,
 	}
 	if _, err := catalog.Resolve(context.Background(), "tvdb", "1", 1, 1); err != nil {
@@ -173,10 +173,10 @@ func TestCatalogRejectsAmbiguousAnimeListsFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	catalog := Catalog{
-		AniBridge: Dataset{
+		AniBridge: NewDataset(Descriptors{
 			"anidb:1:R": {"anilist:10": {}},
 			"anidb:2:R": {"anilist:20": {}},
-		},
+		}),
 		AnimeLists: animeLists,
 	}
 	if _, err := catalog.Resolve(context.Background(), "tvdb", "100", 1, 1); err == nil {
@@ -202,9 +202,9 @@ func TestCatalogRetriesWhenAnOverlappingCandidateCannotBeChecked(t *testing.T) {
 	arm := newARMClient(server.Client(), time.Hour)
 	arm.baseURL = server.URL
 	catalog := Catalog{
-		AniBridge: Dataset{
+		AniBridge: NewDataset(Descriptors{
 			"anidb:1:R": {"anilist:10": {}},
-		},
+		}),
 		AnimeLists: animeLists,
 		arm:        arm,
 	}
