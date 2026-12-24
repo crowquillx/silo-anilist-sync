@@ -41,6 +41,9 @@ type server struct {
 	// its pacing.
 	anilistHTTP *http.Client
 
+	// connected holds accounts validated moments ago. See connected_account.go.
+	connected connectedAccounts
+
 	importsOnce sync.Once
 	imports     *importCache
 
@@ -96,13 +99,23 @@ func (s *server) RefreshCredentials(context.Context, *pluginv1.WatchSyncRefreshC
 func (s *server) GetAccount(ctx context.Context, req *pluginv1.WatchSyncGetAccountRequest) (*pluginv1.WatchSyncGetAccountResponse, error) {
 	auth := req.GetContext()
 	token := auth.GetCredentials().GetAccessToken()
-	account, err := anilist.NewClient(token, nil).Viewer(ctx)
+	account, ok := s.connected.take(token, time.Now())
+	var err error
+	if !ok {
+		account, err = anilist.NewClient(token, nil).Viewer(ctx)
+	}
 	if err != nil {
 		return &pluginv1.WatchSyncGetAccountResponse{Fault: s.callFault(ctx, auth, credentialUserID(auth.GetCredentials()), err)}, nil
 	}
 	response := accountProto(account)
 	s.recordAccount(ctx, auth.GetCapabilityId(), response, token)
 	return &pluginv1.WatchSyncGetAccountResponse{Account: response}, nil
+}
+
+// onAuthorized receives each account that connects with a device code.
+func (s *server) onAuthorized(ctx context.Context, account anilist.Account, token string) {
+	s.connected.put(token, account, time.Now())
+	s.status.recordAccount(ctx, "anilist", account, token)
 }
 
 // recordAccount notes a connected account for the status page.
@@ -272,9 +285,7 @@ func main() {
 	srv.mappings.ConfigureAnimap(mapping.DefaultAnimapURL, pluginStateDir(pluginID))
 	go srv.startAnimapWithoutConfigure()
 	authorization := device.NewService()
-	authorization.OnAuthorized = func(ctx context.Context, account anilist.Account, token string) {
-		srv.status.recordAccount(ctx, "anilist", account, token)
-	}
+	authorization.OnAuthorized = srv.onAuthorized
 	sdkruntime.ServeManifestWithOptions(manifestJSON, version,
 		sdkruntime.CapabilityServers{WatchSyncProvider: srv, HttpRoutes: srv},
 		sdkruntime.WithWatchSyncDeviceAuthorization(authorization),

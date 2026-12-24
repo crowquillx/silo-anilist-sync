@@ -77,10 +77,10 @@ func TestExchangeAPIKeyRejectsInvalidCredential(t *testing.T) {
 }
 
 func TestResolveTargetsRequiresProviderConvergence(t *testing.T) {
-	dataset := mapping.Catalog{AniBridge: mapping.Dataset{
+	dataset := mapping.Catalog{AniBridge: mapping.NewDataset(mapping.Descriptors{
 		"tvdb_show:1:s1": {"anilist:10": {"1-12": "1-12"}},
 		"tmdb_show:2:s1": {"anilist:11": {"1-12": "1-12"}},
-	}}
+	})}
 	_, err := resolveTargets(context.Background(), dataset, &pluginv1.WatchSyncMedia{
 		MediaType:         pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE,
 		SeasonNumber:      1,
@@ -93,10 +93,10 @@ func TestResolveTargetsRequiresProviderConvergence(t *testing.T) {
 }
 
 func TestResolveTargetsMapsEpisode(t *testing.T) {
-	dataset := mapping.Catalog{AniBridge: mapping.Dataset{
+	dataset := mapping.Catalog{AniBridge: mapping.NewDataset(mapping.Descriptors{
 		"tvdb_show:1:s1": {"anilist:10": {"1-12": "1-12"}},
 		"tmdb_show:2:s1": {"anilist:10": {"1-12": "1-12"}},
-	}}
+	})}
 	targets, err := resolveTargets(context.Background(), dataset, &pluginv1.WatchSyncMedia{
 		MediaType:         pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE,
 		SeasonNumber:      1,
@@ -248,10 +248,10 @@ func TestRemoteStatesExpandAniListProgressIntoMappedEpisodes(t *testing.T) {
 	entry.Media.Format = "TV"
 	entry.Media.Title.English = "Example Anime"
 	entry.Media.StartDate.Year = 2024
-	states, _ := remoteStates([]anilist.ListEntry{entry}, mapping.Catalog{AniBridge: mapping.Dataset{
+	states, _ := remoteStates([]anilist.ListEntry{entry}, mapping.Catalog{AniBridge: mapping.NewDataset(mapping.Descriptors{
 		"tvdb_show:100:s2": {"anilist:42": {"1-12": "1-12"}},
 		"tmdb_show:200:s2": {"anilist:42": {"1-12": "1-12"}},
-	}})
+	})})
 	if len(states) != 2 {
 		t.Fatalf("states = %#v", states)
 	}
@@ -274,9 +274,9 @@ func TestRemoteStatesWithoutEntryTimestampOmitLastWatchedAt(t *testing.T) {
 	entry := anilist.ListEntry{ID: 9, MediaID: 42, Status: "CURRENT", Progress: 1}
 	entry.Media.ID = 42
 	entry.Media.Format = "TV"
-	states, _ := remoteStates([]anilist.ListEntry{entry}, mapping.Catalog{AniBridge: mapping.Dataset{
+	states, _ := remoteStates([]anilist.ListEntry{entry}, mapping.Catalog{AniBridge: mapping.NewDataset(mapping.Descriptors{
 		"tvdb_show:100:s1": {"anilist:42": {"1-12": "1-12"}},
-	}})
+	})})
 	if len(states) != 1 || states[0].GetWatched().GetLastWatchedAt() != nil {
 		t.Fatalf("states = %#v", states)
 	}
@@ -359,9 +359,9 @@ func TestOnlyExistingEntriesSkipsMissingTarget(t *testing.T) {
 	defer upstream.Close()
 	client := anilist.NewClient("token", upstream.Client())
 	client.Endpoint = upstream.URL
-	dataset := mapping.Catalog{AniBridge: mapping.Dataset{
+	dataset := mapping.Catalog{AniBridge: mapping.NewDataset(mapping.Descriptors{
 		"tvdb_show:1:s1": {"anilist:10": {"1-12": "1-12"}},
-	}}
+	})}
 	event := &pluginv1.WatchSyncEvent{
 		EventId:   "existing-only-missing",
 		Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED,
@@ -409,12 +409,12 @@ func TestOnlyExistingEntriesAppliesMixedTargets(t *testing.T) {
 	defer upstream.Close()
 	client := anilist.NewClient("token", upstream.Client())
 	client.Endpoint = upstream.URL
-	dataset := mapping.Catalog{AniBridge: mapping.Dataset{
+	dataset := mapping.Catalog{AniBridge: mapping.NewDataset(mapping.Descriptors{
 		"tvdb_show:1:s1": {
 			"anilist:10": {"1-12": "1-12"},
 			"anilist:11": {"1-12": "1-12"},
 		},
-	}}
+	})}
 	event := &pluginv1.WatchSyncEvent{
 		EventId:   "existing-only-mixed",
 		Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED,
@@ -450,9 +450,9 @@ func TestManualWatchedMarksRequireExplicitToggle(t *testing.T) {
 	defer upstream.Close()
 	client := anilist.NewClient("token", upstream.Client())
 	client.Endpoint = upstream.URL
-	dataset := mapping.Catalog{AniBridge: mapping.Dataset{
+	dataset := mapping.Catalog{AniBridge: mapping.NewDataset(mapping.Descriptors{
 		"tvdb_show:1:s1": {"anilist:10": {"1-12": "1-12"}},
-	}}
+	})}
 	event := &pluginv1.WatchSyncEvent{
 		EventId:   "manual-1",
 		Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED,
@@ -493,9 +493,9 @@ func TestPlaybackStopFollowsSiloCompletedFlag(t *testing.T) {
 	defer upstream.Close()
 	client := anilist.NewClient("token", upstream.Client())
 	client.Endpoint = upstream.URL
-	dataset := mapping.Catalog{AniBridge: mapping.Dataset{
+	dataset := mapping.Catalog{AniBridge: mapping.NewDataset(mapping.Descriptors{
 		"tvdb_show:1:s1": {"anilist:10": {"1-12": "1-12"}},
-	}}
+	})}
 	event := &pluginv1.WatchSyncEvent{
 		EventId:           "playback-1",
 		Operation:         pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP,
