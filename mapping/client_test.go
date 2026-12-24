@@ -48,7 +48,7 @@ func TestClientKeepsLastKnownGoodDataset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.AniBridge["tmdb_movie:1"] == nil || second.AniBridge["tmdb_movie:1"] == nil {
+	if len(first.AniBridge.targets("tmdb_movie:1")) == 0 || len(second.AniBridge.targets("tmdb_movie:1")) == 0 {
 		t.Fatalf("last known good mapping was not retained")
 	}
 }
@@ -123,7 +123,7 @@ func TestClientBacksOffAfterFailedDownload(t *testing.T) {
 	now = now.Add(25 * time.Hour)
 	for range 3 {
 		catalog, err := client.Dataset(context.Background())
-		if err != nil || catalog.AniBridge["tmdb_movie:1"] == nil {
+		if err != nil || len(catalog.AniBridge.targets("tmdb_movie:1")) == 0 {
 			t.Fatalf("stale dataset should be kept: %v", err)
 		}
 	}
@@ -163,7 +163,7 @@ func TestCatalogReverseUsesIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if catalog.reverse == nil {
+	if len(catalog.AniBridge.byAniList) == 0 {
 		t.Fatal("catalog has no reverse index")
 	}
 	if sources := catalog.Reverse(2, 3); len(sources) != 3 || sources[2].Episode != 3 {

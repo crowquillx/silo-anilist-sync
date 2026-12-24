@@ -3,11 +3,11 @@ package mapping
 import "testing"
 
 func TestResolveEpisode(t *testing.T) {
-	dataset := Dataset{
+	dataset := NewDataset(Descriptors{
 		"tvdb_show:100:s2": {
 			"anilist:42": {"1-12": "1-12"},
 		},
-	}
+	})
 	targets, err := dataset.Resolve("tvdb", "100", 2, 7)
 	if err != nil {
 		t.Fatal(err)
@@ -18,7 +18,7 @@ func TestResolveEpisode(t *testing.T) {
 }
 
 func TestResolveIdentityMapping(t *testing.T) {
-	dataset := Dataset{"tmdb_show:55:s1": {"anilist:9": {}}}
+	dataset := NewDataset(Descriptors{"tmdb_show:55:s1": {"anilist:9": {}}})
 	targets, err := dataset.Resolve("tmdb", "55", 1, 3)
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +72,7 @@ func TestZeroRatioTargetMapsToNothing(t *testing.T) {
 
 func TestMovieDescriptor(t *testing.T) {
 	for _, provider := range []string{"tmdb", "tvdb"} {
-		dataset := Dataset{provider + "_movie:1": {"anilist:2": {}}}
+		dataset := NewDataset(Descriptors{provider + "_movie:1": {"anilist:2": {}}})
 		targets, err := dataset.Resolve(provider, "1", -1, 1)
 		if err != nil || len(targets) != 1 || targets[0].AniListID != 2 {
 			t.Fatalf("%s targets = %#v, err = %v", provider, targets, err)
@@ -81,10 +81,10 @@ func TestMovieDescriptor(t *testing.T) {
 }
 
 func TestReversePrefersCompleteTVDBSeriesAndMergesMatchingIDs(t *testing.T) {
-	dataset := Dataset{
+	dataset := NewDataset(Descriptors{
 		"tvdb_show:100:s2": {"anilist:42": {"1-12": "1-12"}},
 		"tmdb_show:200:s2": {"anilist:42": {"1-12": "1-12"}},
-	}
+	})
 	sources := dataset.Reverse(42, 2)
 	if len(sources) != 2 {
 		t.Fatalf("sources = %#v", sources)
@@ -96,10 +96,10 @@ func TestReversePrefersCompleteTVDBSeriesAndMergesMatchingIDs(t *testing.T) {
 }
 
 func TestReverseRatiosRepresentCompletedSourceEpisodes(t *testing.T) {
-	dataset := Dataset{
+	dataset := NewDataset(Descriptors{
 		"tvdb_show:100:s1": {"anilist:42": {"1-4": "1-2|2"}},
 		"tvdb_show:200:s1": {"anilist:43": {"1-2": "1-6|-3"}},
-	}
+	})
 	manySources := dataset.Reverse(42, 1)
 	if len(manySources) != 2 || manySources[1].Episode != 2 {
 		t.Fatalf("two-source projection = %#v", manySources)
@@ -115,10 +115,10 @@ func TestReverseRatiosRepresentCompletedSourceEpisodes(t *testing.T) {
 }
 
 func TestReversePrefersTMDBMovieIdentity(t *testing.T) {
-	dataset := Dataset{
+	dataset := NewDataset(Descriptors{
 		"tvdb_movie:100": {"anilist:42": {}},
 		"tmdb_movie:200": {"anilist:42": {}},
-	}
+	})
 	sources := dataset.Reverse(42, 1)
 	if len(sources) != 1 || !sources[0].Movie ||
 		sources[0].ExternalIDs["tmdb"] != "200" || sources[0].ExternalIDs["tvdb"] != "100" {
@@ -131,26 +131,26 @@ func TestReversePrefersTMDBMovieIdentity(t *testing.T) {
 // A zero-ratio row implies no source progress, and an unreadable row must
 // never fail the whole watched import.
 func TestReverseIgnoresZeroRatioAndUnreadableRows(t *testing.T) {
-	dataset := Dataset{
+	dataset := NewDataset(Descriptors{
 		"tvdb_show:305089:s1": {"anilist:189046": {"1-19": "1-19|0"}},
 		"tvdb_show:305089:s4": {"anilist:189046": {"1-19": "1-19"}},
 		"tmdb_show:65942:s1":  {"anilist:189046": {"67-85": "1-19"}},
-	}
+	})
 	sources := dataset.Reverse(189046, 3)
 	if len(sources) != 3 || sources[0].Season != 4 || sources[0].Episode != 1 || sources[2].Episode != 3 {
 		t.Fatalf("sources = %#v", sources)
 	}
 
-	only := Dataset{"tvdb_show:305089:s1": {"anilist:189046": {"1-19": "1-19|0"}}}
+	only := NewDataset(Descriptors{"tvdb_show:305089:s1": {"anilist:189046": {"1-19": "1-19|0"}}})
 	if got := only.Reverse(189046, 19); len(got) != 0 {
 		t.Fatalf("zero-ratio-only dataset should yield no sources, got %#v", got)
 	}
 
-	corrupt := Dataset{
+	corrupt := NewDataset(Descriptors{
 		"tvdb_show:1:s1": {"anilist:42": {"1-4": "not-a-range"}},
 		"tvdb_show:2:s1": {"anilist:42": {"garbage": "1-4"}},
 		"tmdb_show:3:s1": {"anilist:42": {"1-4": "1-4"}},
-	}
+	})
 	sources = corrupt.Reverse(42, 2)
 	if len(sources) != 2 || sources[1].ExternalIDs["tmdb"] != "3" {
 		t.Fatalf("unreadable rows should be skipped, got %#v", sources)
@@ -172,15 +172,15 @@ func TestMapEpisodeSkipsUnreadableRowsDeterministically(t *testing.T) {
 }
 
 func TestReverseIndexedMatchesReverse(t *testing.T) {
-	dataset := Dataset{
+	descriptors := Descriptors{
 		"tvdb_show:100:s1": {"anilist:42": {"1-12": "1-12"}, "anilist:43": {"13-24": "1-12"}},
 		"tmdb_show:55:s1":  {"anilist:42": {}},
 		"tmdb_movie:7":     {"anilist:44": {}},
 	}
-	index := dataset.BuildReverseIndex()
+	dataset := NewDataset(descriptors)
 	for _, test := range []struct{ id, progress int }{{42, 5}, {43, 2}, {44, 1}, {45, 1}} {
-		want := dataset.Reverse(test.id, test.progress)
-		got := dataset.ReverseIndexed(index, test.id, test.progress)
+		want := descriptors.reverse(test.id, test.progress)
+		got := dataset.Reverse(test.id, test.progress)
 		if len(want) != len(got) {
 			t.Fatalf("anilist %d: indexed %#v, scan %#v", test.id, got, want)
 		}
