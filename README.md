@@ -32,6 +32,8 @@ animap answers first wherever it can. When it places an episode, that placement 
 
 The plugin checks animap at start-up and then once a day. It first asks which release is the latest and downloads nothing when that is the copy it holds. A new release is checked against its `.sha256` file and the format's rules, saved as the last good copy in `plugin-state/dev.crowquillx.anilist-sync` in Silo's plugin cache directory, and read from there at the next start. A failed check keeps the copy held, and the mappings use the other sources until animap first loads. The plugin's **Global Configuration** can turn animap off or point it at a mirror that serves `animap.json` and `animap.json.sha256`.
 
+AniBridge and Anime-Lists are saved in the same directory and checked once a day, which downloads nothing when they have not changed. A start reads the saved copies, so syncing works at once, and while the hosts are down. A check runs in the background while the saved copy is used; only a copy last checked more than a week ago waits for its check first, and is used all the same when that fails. Until each has loaded once, syncs that need it wait and are tried again.
+
 ## Shoko VFS libraries
 
 A library built by the [ShokoAnime VFS](https://github.com/crowquillx/silo-shoko-plugin) plugin follows your Shoko groups: each series in a group is one season, numbered in Shoko's order, so its season and episode numbers often differ from TVDB's and TMDB's. Silo can still give those shows TVDB, TMDB and IMDb IDs, and the plain **AniList** connection maps episodes by those IDs and the season and episode number. For a Shoko VFS show that means the wrong AniList entry or progress whenever Shoko's group order differs from TVDB's or TMDB's.
@@ -50,7 +52,7 @@ Administrators find **AniList Sync** in the admin menu. It shows:
 - each connected AniList account, with token expiry, what was last sent and imported, and anything that needs a reconnect,
 - AniList entries no mapping covers, so their history was not imported,
 - recent exports AniList rejected or that will be retried, with the reason,
-- the age of the mapping data and failed downloads, with animap's release, when it was built and when the plugin last checked for a new one,
+- the age of the mapping data, when the plugin last checked for newer files and failed downloads, with animap's release and when it was built,
 - AniList's request limit and recent throttling.
 
 **Rescan all accounts on their next sync** reads every account's whole list once, for example after mappings improved. The **Full import rescan** setting does the same when turned on.

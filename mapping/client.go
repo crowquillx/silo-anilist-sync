@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -251,10 +250,17 @@ type Client struct {
 	mu         sync.RWMutex
 	dataset    Dataset
 	reverse    ReverseIndex
-	aniBridge  sourceState
+	aniBridge  fileSource
 	animeLists AnimeListsDataset
-	animeList  sourceState
+	animeList  fileSource
 	arm        *ARMClient
+	// stateDir keeps the last good copy of every dataset; empty keeps them
+	// in memory only.
+	stateDir     string
+	stallTimeout time.Duration
+	// stepEnded is closed and replaced when a read or download of either
+	// file ends.
+	stepEnded chan struct{}
 
 	// animap is off until ConfigureAnimap gives it a URL. WarmAnimap
 	// checks it once a day, one check at a time under animapRefresh;
@@ -262,7 +268,6 @@ type Client struct {
 	// when the held copy was read.
 	animapRefresh   sync.Mutex
 	animapURL       string
-	animapDir       string
 	animapMinRows   int
 	animap          *animapIndex
 	animapMeta      animapMeta
@@ -298,7 +303,9 @@ func (s *sourceState) loaded(entries int, now time.Time) {
 	*s = sourceState{loadedAt: now, entries: entries}
 }
 
-// SourceStatus describes one mapping dataset for the status page.
+// SourceStatus describes one mapping dataset for the status page. LoadedAt is
+// when AniBridge or Anime-Lists was downloaded, which a restart keeps, and
+// when animap was read into memory.
 type SourceStatus struct {
 	Name      string
 	LoadedAt  time.Time
@@ -306,11 +313,11 @@ type SourceStatus struct {
 	LastError string
 	ErrorAt   time.Time
 	RetryAt   time.Time
-	// Release, BuiltAt and CheckedAt describe animap: the release tag held,
-	// when that file was built, and the last successful check for a newer
-	// one.
-	Release   string    `json:",omitempty"`
-	BuiltAt   time.Time `json:",omitzero"`
+	// Release and BuiltAt describe animap: the release tag held and when
+	// that file was built.
+	Release string    `json:",omitempty"`
+	BuiltAt time.Time `json:",omitzero"`
+	// CheckedAt is the last successful check for a newer file.
 	CheckedAt time.Time `json:",omitzero"`
 }
 
@@ -336,7 +343,12 @@ func (c *Client) Status() []SourceStatus {
 		}
 		out = append(out, animap)
 	}
-	return append(out, status("AniBridge", c.aniBridge), status("Anime-Lists", c.animeList))
+	for _, source := range []*fileSource{&c.aniBridge, &c.animeList} {
+		file := status(source.name, source.sourceState)
+		file.LoadedAt, file.CheckedAt = source.meta.FetchedAt, source.loadedAt
+		out = append(out, file)
+	}
+	return out
 }
 
 func NewClient(httpClient *http.Client) *Client {
@@ -346,46 +358,59 @@ func NewClient(httpClient *http.Client) *Client {
 	client := &Client{
 		url: DefaultURL, animeListsURL: DefaultAnimeListsURL,
 		httpClient: httpClient, maxAge: 24 * time.Hour, now: time.Now,
-		animapMinRows: animapMinRows,
+		animapMinRows: animapMinRows, stallTimeout: stallTimeout,
+		stepEnded: make(chan struct{}),
 	}
+	client.aniBridge = fileSource{name: "AniBridge", file: "anibridge.json", parse: func(data []byte) (func() int, error) {
+		dataset, err := parseAniBridge(data)
+		if err != nil {
+			return nil, err
+		}
+		reverse := dataset.BuildReverseIndex()
+		return func() int {
+			client.dataset, client.reverse = dataset, reverse
+			return len(dataset)
+		}, nil
+	}}
+	client.animeList = fileSource{name: "Anime-Lists", file: "anime-list.xml", parse: func(data []byte) (func() int, error) {
+		dataset, err := parseAnimeLists(data)
+		if err != nil {
+			return nil, err
+		}
+		return func() int {
+			client.animeLists = dataset
+			return len(dataset)
+		}, nil
+	}}
 	client.arm = newARMClient(httpClient, client.maxAge)
 	return client
 }
 
-// Dataset returns the mapping catalog, downloading a dataset when it is
-// older than a day. A failed download keeps the previous copy and is not
-// retried until its backoff passes, so an outage of the mapping host does
-// not stall every request behind a download that will fail again. animap is
-// not downloaded here: WarmAnimap keeps it current in the background, and
+// Dataset returns the mapping catalog. AniBridge and Anime-Lists are read
+// from their saved copies first and checked for a new file once a day, in the
+// background: a request waits only for a dataset it has no usable copy of,
+// and only as long as its own deadline allows. A failed download keeps the
+// previous copy and is not retried until its backoff passes, so an outage of
+// the mapping host does not stall every request behind a download that will
+// fail again. animap is not downloaded here: WarmAnimap keeps it current, and
 // the catalog uses whatever copy it holds.
 func (c *Client) Dataset(ctx context.Context) (Catalog, error) {
-	c.mu.RLock()
-	if !c.due(c.aniBridge) && !c.due(c.animeList) {
-		catalog, err := c.catalog()
-		c.mu.RUnlock()
-		return catalog, err
+	if deadline, ok := ctx.Deadline(); ok {
+		margin := min(replyMargin, time.Until(deadline)/10)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-margin))
+		defer cancel()
 	}
-	c.mu.RUnlock()
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.due(c.aniBridge) {
-		dataset, err := c.downloadAniBridge(ctx)
-		if err != nil {
-			c.aniBridge.failed(err, c.clock())
-		} else {
-			c.dataset, c.reverse = dataset, dataset.BuildReverseIndex()
-			c.aniBridge.loaded(len(dataset), c.clock())
+	for ctx.Err() == nil && c.startDue() {
+		ended := c.stepEnded
+		c.mu.Unlock()
+		select {
+		case <-ended:
+		case <-ctx.Done():
 		}
-	}
-	if c.due(c.animeList) {
-		animeLists, err := c.downloadAnimeLists(ctx)
-		if err != nil {
-			c.animeList.failed(err, c.clock())
-		} else {
-			c.animeLists = animeLists
-			c.animeList.loaded(len(animeLists), c.clock())
-		}
+		c.mu.Lock()
 	}
 	return c.catalog()
 }
@@ -436,28 +461,8 @@ func errOrUnavailable(err error, message string) error {
 	return errors.New(message)
 }
 
-func (c *Client) downloadAniBridge(ctx context.Context) (Dataset, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create mappings request: %w", err)
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("download AniBridge mappings: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download AniBridge mappings: HTTP %d", resp.StatusCode)
-	}
-	const maxMappingsSize = 64 << 20
-	limited := io.LimitReader(resp.Body, maxMappingsSize+1)
-	data, err := io.ReadAll(limited)
-	if err != nil {
-		return nil, fmt.Errorf("read AniBridge mappings: %w", err)
-	}
-	if len(data) > maxMappingsSize {
-		return nil, fmt.Errorf("AniBridge mappings exceed %d bytes", maxMappingsSize)
-	}
+// parseAniBridge reads a downloaded or saved AniBridge file.
+func parseAniBridge(data []byte) (Dataset, error) {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("decode AniBridge mappings: %w", err)
@@ -480,28 +485,4 @@ func (c *Client) downloadAniBridge(ctx context.Context) (Dataset, error) {
 		dataset[descriptor] = targets
 	}
 	return dataset, nil
-}
-
-func (c *Client) downloadAnimeLists(ctx context.Context) (AnimeListsDataset, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.animeListsURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create Anime-Lists request: %w", err)
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("download Anime-Lists mappings: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download Anime-Lists mappings: HTTP %d", resp.StatusCode)
-	}
-	const maxMappingsSize = 64 << 20
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMappingsSize+1))
-	if err != nil {
-		return nil, fmt.Errorf("read Anime-Lists mappings: %w", err)
-	}
-	if len(data) > maxMappingsSize {
-		return nil, fmt.Errorf("Anime-Lists mappings exceed %d bytes", maxMappingsSize)
-	}
-	return parseAnimeLists(data)
 }

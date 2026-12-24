@@ -55,9 +55,10 @@ func readMappingConfig(entries []*pluginv1.ConfigEntry) mappingConfig {
 	return config
 }
 
-// configureMappings applies the mapping settings Silo sends at start-up and
-// starts the daily animap check. Silo restarts the plugin when the settings
-// change, so the check starts once.
+// configureMappings applies the mapping settings Silo sends at start-up,
+// starts reading the saved mapping data and starts the daily animap check.
+// Silo restarts the plugin when the settings change, so the check starts
+// once.
 func (s *server) configureMappings(_ context.Context, entries []*pluginv1.ConfigEntry) error {
 	config := readMappingConfig(entries)
 	animapURL := ""
@@ -65,6 +66,7 @@ func (s *server) configureMappings(_ context.Context, entries []*pluginv1.Config
 		animapURL = config.animapURL
 	}
 	s.mappings.ConfigureAnimap(animapURL, pluginStateDir(pluginID))
+	s.mappings.LoadSaved()
 	s.warmOnce.Do(func() { go s.keepAnimapFresh() })
 	return nil
 }

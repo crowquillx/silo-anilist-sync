@@ -9,13 +9,7 @@ import (
 )
 
 func TestClientValidatesSchemaMajor(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"$meta":{"schema_version":"4.0.0"}}`))
-	}))
-	defer server.Close()
-	client := NewClient(server.Client())
-	client.url = server.URL
-	if _, err := client.downloadAniBridge(context.Background()); err == nil {
+	if _, err := parseAniBridge([]byte(`{"$meta":{"schema_version":"4.0.0"}}`)); err == nil {
 		t.Fatal("expected unsupported schema to fail")
 	}
 }
@@ -126,6 +120,7 @@ func TestClientBacksOffAfterFailedDownload(t *testing.T) {
 		if err != nil || catalog.AniBridge["tmdb_movie:1"] == nil {
 			t.Fatalf("stale dataset should be kept: %v", err)
 		}
+		waitForRefresh(client)
 	}
 	if aniBridgeCalls != 2 {
 		t.Fatalf("AniBridge downloads = %d; want one retry during backoff", aniBridgeCalls)
@@ -139,6 +134,7 @@ func TestClientBacksOffAfterFailedDownload(t *testing.T) {
 	if _, err := client.Dataset(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	waitForRefresh(client)
 	if aniBridgeCalls != 3 {
 		t.Fatalf("AniBridge downloads = %d; want a retry after the backoff", aniBridgeCalls)
 	}

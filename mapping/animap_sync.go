@@ -50,9 +50,9 @@ type animapMeta struct {
 	FetchedAt   time.Time `json:"fetched_at"`
 }
 
-// ConfigureAnimap sets where animap is downloaded from and the directory its
-// last good copy is kept in. An empty url turns animap off; an empty dir
-// keeps it in memory only.
+// ConfigureAnimap sets where animap is downloaded from and the directory the
+// last good copy of every mapping dataset is kept in. An empty url turns
+// animap off; an empty dir keeps the datasets in memory only.
 func (c *Client) ConfigureAnimap(rawURL, dir string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -60,7 +60,7 @@ func (c *Client) ConfigureAnimap(rawURL, dir string) {
 		c.animap, c.animapMeta, c.animapState = nil, animapMeta{}, sourceState{}
 		c.animapDiskTried = false
 	}
-	c.animapURL, c.animapDir = rawURL, dir
+	c.animapURL, c.stateDir = rawURL, dir
 }
 
 // WarmAnimap checks animap when it is due, without loading the other
@@ -76,7 +76,7 @@ func (c *Client) WarmAnimap(ctx context.Context) {
 		return
 	}
 	job := animapJob{
-		url: c.animapURL, dir: c.animapDir, client: c.httpClient, minRows: c.animapMinRows, now: c.clock,
+		url: c.animapURL, dir: c.stateDir, client: c.httpClient, minRows: c.animapMinRows, now: c.clock,
 		held: c.animap != nil, heldMeta: c.animapMeta,
 	}
 	loadDisk := c.animap == nil && !c.animapDiskTried
