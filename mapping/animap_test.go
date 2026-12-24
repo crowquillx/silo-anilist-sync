@@ -64,10 +64,10 @@ func fixtureIndex(t *testing.T) *animapIndex {
 }
 
 func TestAnimapResolvesAniDBEpisodesThroughEntryParts(t *testing.T) {
-	catalog := Catalog{animap: fixtureIndex(t), AniBridge: Dataset{
+	catalog := Catalog{animap: fixtureIndex(t), AniBridge: NewDataset(Descriptors{
 		"anidb:100:R": {"anilist:9999": {"1-4": "1-4"}},
 		"anidb:300:R": {"anilist:3000": {"1-2": "1-2"}},
-	}}
+	})}
 	for _, tc := range []struct {
 		name, anime, scope string
 		episode            int
@@ -96,9 +96,9 @@ func TestAnimapResolvesAniDBEpisodesThroughEntryParts(t *testing.T) {
 }
 
 func TestAnimapReverseAniDBListsEntryParts(t *testing.T) {
-	catalog := Catalog{animap: fixtureIndex(t), AniBridge: Dataset{
+	catalog := Catalog{animap: fixtureIndex(t), AniBridge: NewDataset(Descriptors{
 		"anidb:300:R": {"anilist:1003": {"1-2": "1-2"}},
-	}}
+	})}
 	got := catalog.ReverseAniDB(1001, 4)
 	want := []AniDBSource{{"100", "S", 1}, {"101", "R", 1}, {"101", "R", 2}, {"101", "R", 3}}
 	if !reflect.DeepEqual(got, want) {
@@ -117,10 +117,10 @@ func TestAnimapReverseAniDBListsEntryParts(t *testing.T) {
 }
 
 func TestAnimapResolvesTVDBEpisodesAndTMDBMovies(t *testing.T) {
-	catalog := Catalog{animap: fixtureIndex(t), AniBridge: Dataset{
+	catalog := Catalog{animap: fixtureIndex(t), AniBridge: NewDataset(Descriptors{
 		"tvdb_show:500:s1": {"anilist:9999": {"1-4": "1-4"}},
 		"tvdb_show:900:s1": {"anilist:3000": {"1-2": "1-2"}},
-	}}
+	})}
 	for _, tc := range []struct {
 		name, provider, id string
 		season, episode    int
@@ -148,13 +148,13 @@ func TestAnimapResolvesTVDBEpisodesAndTMDBMovies(t *testing.T) {
 }
 
 func TestAnimapReverseMapsStatedPlacements(t *testing.T) {
-	aniBridge := Dataset{
+	aniBridge := NewDataset(Descriptors{
 		"tvdb_show:500:s1": {"anilist:1000": {"1-4": "1-4"}, "anilist:1004": {"1": "1"}},
 		"tmdb_show:42:s1":  {"anilist:1000": {"1-4": "1-4"}},
 		"tmdb_movie:777":   {"anilist:1002": {}},
 		"imdb_movie:tt7":   {"anilist:1002": {}},
 		"tvdb_show:900:s1": {"anilist:1003": {"1-2": "1-2"}},
-	}
+	})
 	catalog := Catalog{animap: fixtureIndex(t), AniBridge: aniBridge}
 	show := func(tvdb string, season, episode int, more ...string) MediaSource {
 		ids := map[string]string{"tvdb": tvdb}
@@ -182,9 +182,9 @@ func TestAnimapReverseMapsStatedPlacements(t *testing.T) {
 			[]MediaSource{{Movie: true, ExternalIDs: map[string]string{"tmdb": "777", "imdb": "tt7"}}}},
 		{"lands nowhere is trusted over AniBridge", catalog, 1004, 1, nil},
 		{"ambiguous entry falls back", catalog, 1003, 1, []MediaSource{show("900", 1, 1)}},
-		{"AniBridge's movie is kept when animap names none", Catalog{animap: catalog.animap, AniBridge: Dataset{
+		{"AniBridge's movie is kept when animap names none", Catalog{animap: catalog.animap, AniBridge: NewDataset(Descriptors{
 			"tmdb_movie:4004": {"anilist:1004": {}},
-		}}, 1004, 1, []MediaSource{{Movie: true, ExternalIDs: map[string]string{"tmdb": "4004"}}}},
+		})}, 1004, 1, []MediaSource{{Movie: true, ExternalIDs: map[string]string{"tmdb": "4004"}}}},
 	} {
 		got := tc.catalog.Reverse(tc.anilist, tc.progress)
 		if len(got) == 0 && len(tc.want) == 0 {

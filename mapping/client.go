@@ -1,8 +1,8 @@
 package mapping
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -18,11 +18,10 @@ const DefaultURL = "https://github.com/anibridge/anibridge-mappings/releases/dow
 // consulted first wherever it can answer; AniBridge, Anime-Lists and ARM
 // follow as fallbacks in that order.
 type Catalog struct {
-	AniBridge    Dataset
+	AniBridge    *Dataset
 	AnimeLists   AnimeListsDataset
 	animap       *animapIndex
 	arm          *ARMClient
-	reverse      ReverseIndex
 	aniBridgeErr error
 	animeListErr error
 }
@@ -38,7 +37,7 @@ type Catalog struct {
 // states a TMDB movie only where it knows one, so AniBridge's movie is kept
 // when animap names none.
 func (c Catalog) Reverse(anilistID, progress int) []MediaSource {
-	fallback := c.reverseAniBridge(anilistID, progress)
+	fallback := c.AniBridge.Reverse(anilistID, progress)
 	answer, ok := c.animap.reverse(anilistID, progress)
 	if !ok {
 		return fallback
@@ -68,13 +67,6 @@ func hasMovie(sources []MediaSource) bool {
 		}
 	}
 	return false
-}
-
-func (c Catalog) reverseAniBridge(anilistID, progress int) []MediaSource {
-	if c.reverse != nil {
-		return c.AniBridge.ReverseIndexed(c.reverse, anilistID, progress)
-	}
-	return c.AniBridge.Reverse(anilistID, progress)
 }
 
 // enrichSources adds AniBridge's other ids to the animap sources naming the
@@ -248,8 +240,7 @@ type Client struct {
 	now           func() time.Time
 
 	mu         sync.RWMutex
-	dataset    Dataset
-	reverse    ReverseIndex
+	dataset    *Dataset
 	aniBridge  fileSource
 	animeLists AnimeListsDataset
 	animeList  fileSource
@@ -362,14 +353,13 @@ func NewClient(httpClient *http.Client) *Client {
 		stepEnded: make(chan struct{}),
 	}
 	client.aniBridge = fileSource{name: "AniBridge", file: "anibridge.json", parse: func(data []byte) (func() int, error) {
-		dataset, err := parseAniBridge(data)
+		dataset, err := parseAniBridge(bytes.NewReader(data))
 		if err != nil {
 			return nil, err
 		}
-		reverse := dataset.BuildReverseIndex()
 		return func() int {
-			client.dataset, client.reverse = dataset, reverse
-			return len(dataset)
+			client.dataset = dataset
+			return dataset.entries
 		}, nil
 	}}
 	client.animeList = fileSource{name: "Anime-Lists", file: "anime-list.xml", parse: func(data []byte) (func() int, error) {
@@ -449,7 +439,7 @@ func (c *Client) catalog() (Catalog, error) {
 		return Catalog{}, aniBridgeErr
 	}
 	return Catalog{
-		AniBridge: c.dataset, AnimeLists: c.animeLists, animap: animap, arm: c.arm, reverse: c.reverse,
+		AniBridge: c.dataset, AnimeLists: c.animeLists, animap: animap, arm: c.arm,
 		aniBridgeErr: aniBridgeErr, animeListErr: animeListErr,
 	}, nil
 }
@@ -459,30 +449,4 @@ func errOrUnavailable(err error, message string) error {
 		return err
 	}
 	return errors.New(message)
-}
-
-// parseAniBridge reads a downloaded or saved AniBridge file.
-func parseAniBridge(data []byte) (Dataset, error) {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("decode AniBridge mappings: %w", err)
-	}
-	var metadata struct {
-		SchemaVersion string `json:"schema_version"`
-	}
-	if err := json.Unmarshal(raw["$meta"], &metadata); err != nil || !strings.HasPrefix(metadata.SchemaVersion, "3.") {
-		return nil, fmt.Errorf("unsupported AniBridge schema version %q", metadata.SchemaVersion)
-	}
-	dataset := make(Dataset, len(raw)-1)
-	for descriptor, encoded := range raw {
-		if descriptor == "$meta" {
-			continue
-		}
-		var targets map[string]map[string]string
-		if err := json.Unmarshal(encoded, &targets); err != nil {
-			return nil, fmt.Errorf("decode AniBridge descriptor %q: %w", descriptor, err)
-		}
-		dataset[descriptor] = targets
-	}
-	return dataset, nil
 }
