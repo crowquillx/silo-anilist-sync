@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,8 +21,14 @@ const (
 	// while a new one is read in the background.
 	shokoIndexFresh  = 6 * time.Hour
 	shokoIndexUsable = 24 * time.Hour
-	// shokoIndexBuildTimeout bounds one reading of a profile's catalog.
-	shokoIndexBuildTimeout = 15 * time.Minute
+	// shokoIndexBuildTimeout bounds one reading of a profile's catalog. At
+	// the 10 requests a second that readings with a standard API key keep to,
+	// it is enough for 180,000 requests. 2,000 series take about 7,800 (13
+	// minutes) when most are ordinary, 21,000 (35 minutes) when most are VFS
+	// shows, and 158,000 (4.4 hours) when Silo also numbers those another way
+	// and hides file names from the profile. It stays under shokoIndexFresh,
+	// so a reading ends before the next is due.
+	shokoIndexBuildTimeout = 5 * time.Hour
 	// shokoIndexRetry is how long a failed reading waits before the next.
 	shokoIndexRetry = 5 * time.Minute
 	// shokoIndexWait is the longest an import waits for a reading to finish
@@ -32,6 +39,12 @@ const (
 	// maxShokoIndexes bounds the connections whose index is kept.
 	maxShokoIndexes = 8
 )
+
+// siloReadBackoff is the wait before a failed request of a reading is sent
+// again. It doubles each time, 15 seconds in all, so an import that waits for
+// the first reading still gets the reason when Silo cannot be reached. Tests
+// shorten it.
+var siloReadBackoff = time.Second
 
 // errShokoIndexPending means the profile's Shoko VFS shows are still being
 // read. The import is retried shortly instead of emitting states that could
@@ -369,11 +382,21 @@ func placeShokoLinks(ctx context.Context, catalog shokoCatalog, episodes []silos
 // catalog takes longer than one import call, so it runs in the background:
 // an import waits briefly, then asks Silo to retry. An index older than
 // shokoIndexFresh is replaced in the background while it keeps serving.
+// Finished indexes are also saved in dir, since Silo stops an unused plugin
+// process between syncs.
 type shokoIndexCache struct {
 	mu      sync.Mutex
 	now     func() time.Time
 	wait    time.Duration
 	entries map[string]*shokoIndexEntry
+	// pacers holds one pacer per Silo API key, since profiles of one account
+	// share its key and its request limit. They are small and never dropped:
+	// a reading that lost its pacer could not share the limit with the next.
+	pacers map[string]*silostate.Pacer
+	// dir is the plugin's state directory, or "" to keep indexes in memory
+	// only. store reaches Silo's plugin host during a reading.
+	dir   string
+	store func() instanceStore
 }
 
 type shokoIndexEntry struct {
@@ -391,7 +414,10 @@ type shokoIndexBuild struct {
 }
 
 func newShokoIndexCache() *shokoIndexCache {
-	return &shokoIndexCache{now: time.Now, wait: shokoIndexWait, entries: make(map[string]*shokoIndexEntry)}
+	return &shokoIndexCache{
+		now: time.Now, wait: shokoIndexWait, entries: make(map[string]*shokoIndexEntry), pacers: make(map[string]*silostate.Pacer),
+		dir: pluginStateDir(pluginID), store: hostInstanceStore,
+	}
 }
 
 func (s *server) shokoIndexCache() *shokoIndexCache {
@@ -412,6 +438,10 @@ func (c *shokoIndexCache) get(ctx context.Context, key string, read func(context
 	if entry == nil {
 		c.evictLocked()
 		entry = &shokoIndexEntry{}
+		if c.dir != "" {
+			// No usable file is the same as no index: a reading starts.
+			entry.index, _ = loadShokoIndex(c.dir, key, now)
+		}
 		c.entries[key] = entry
 	}
 	entry.usedAt = now
@@ -457,7 +487,13 @@ func (c *shokoIndexCache) startLocked(key string, entry *shokoIndexEntry, read f
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), shokoIndexBuildTimeout)
 		defer cancel()
+		go keepPluginRunning(ctx, c.store)
 		index, err := read(ctx)
+		if err == nil && c.dir != "" {
+			if saveErr := saveShokoIndex(c.dir, key, index, c.now()); saveErr != nil {
+				slog.Warn("the Shoko episode index could not be saved and is lost when Silo stops the plugin", "error", saveErr)
+			}
+		}
 		c.mu.Lock()
 		build.index, build.err = index, err
 		if c.entries[key] == entry {
@@ -487,6 +523,19 @@ func (c *shokoIndexCache) evictLocked() {
 	}
 }
 
+// pacer returns the pacer every reading with config's API key shares.
+func (c *shokoIndexCache) pacer(config silostate.Config) *silostate.Pacer {
+	key := siloConnectionKey(silostate.Config{BaseURL: strings.TrimRight(config.BaseURL, "/"), APIKey: config.APIKey})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	pacer := c.pacers[key]
+	if pacer == nil {
+		pacer = silostate.NewPacer(siloReadBackoff)
+		c.pacers[key] = pacer
+	}
+	return pacer
+}
+
 // importShokoIndex returns a verified connection's index, or nil for a
 // connection without Silo access.
 func (s *server) importShokoIndex(ctx context.Context, auth *pluginv1.WatchSyncAuthenticatedContext) (*shokoIndex, error) {
@@ -498,7 +547,7 @@ func (s *server) importShokoIndex(ctx context.Context, auth *pluginv1.WatchSyncA
 		return nil, err
 	}
 	cache := s.shokoIndexCache()
-	client := silostate.NewClient(config)
+	client := silostate.NewClient(config).Paced(cache.pacer(config))
 	return cache.get(ctx, siloConnectionKey(config), func(ctx context.Context) (*shokoIndex, error) {
 		return buildShokoIndex(ctx, client, cache.now())
 	})

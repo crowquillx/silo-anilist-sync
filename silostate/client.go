@@ -70,6 +70,9 @@ type Client struct {
 	// as that profile.
 	primaryMu sync.Mutex
 	primary   string
+
+	// pacer is set for a client made by Paced.
+	pacer *Pacer
 }
 
 func NewClient(config Config) *Client {
@@ -208,41 +211,65 @@ func (c *Client) getJSONAs(ctx context.Context, profile, path string, query url.
 	if len(query) > 0 {
 		address += "?" + query.Encode()
 	}
+	var status int
+	var body []byte
+	var err error
+	if c.pacer != nil {
+		status, body, err = c.fetchPaced(ctx, profile, address, purpose, limit)
+	} else {
+		status, _, body, err = c.fetch(ctx, profile, address, purpose, limit)
+	}
+	if err != nil {
+		return status, err
+	}
+	if status == http.StatusNotFound {
+		// A 404 body is read only to tell Silo's own errors apart. It is
+		// never shown, so an unreadable one is not an error.
+		_ = json.Unmarshal(body, target)
+		return status, nil
+	}
+	if int64(len(body)) > limit || json.Unmarshal(body, target) != nil {
+		return status, &Error{Temporary, "Silo returned an unreadable " + purpose + " response"}
+	}
+	return status, nil
+}
+
+// fetch sends one request and returns the status, headers and body of a 200
+// or 404 answer. Any other answer is an error. A body over limit is cut one
+// byte past it.
+func (c *Client) fetch(ctx context.Context, profile, address, purpose string, limit int64) (int, http.Header, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
-		return 0, &Error{InvalidConfig, "Silo server URL is invalid"}
+		return 0, nil, nil, &Error{InvalidConfig, "Silo server URL is invalid"}
 	}
 	req.Header.Set("Authorization", "Bearer "+c.config.APIKey)
 	req.Header.Set("X-Profile-Id", profile)
 	req.Header.Set("Accept", "application/json")
 	response, err := c.http.Do(req)
 	if err != nil {
-		return 0, &Error{Temporary, "Silo " + purpose + " request failed; try again"}
+		return 0, nil, nil, &Error{Temporary, "Silo " + purpose + " request failed; try again"}
 	}
 	defer response.Body.Close()
 	switch response.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound:
-		// A 404 body is read only to tell Silo's own errors apart. It is
-		// never shown, so an unreadable one is not an error.
 		body, _ := io.ReadAll(io.LimitReader(response.Body, 64<<10))
-		_ = json.Unmarshal(body, target)
-		return response.StatusCode, nil
+		return response.StatusCode, response.Header, body, nil
 	case http.StatusUnauthorized:
-		return response.StatusCode, &Error{InvalidCredential, "Silo API key was rejected; reconnect with a valid key"}
+		return response.StatusCode, response.Header, nil, &Error{InvalidCredential, "Silo API key was rejected; reconnect with a valid key"}
 	case http.StatusForbidden:
-		return response.StatusCode, &Error{PermissionDenied, "Silo denied " + purpose + " for the selected profile"}
+		return response.StatusCode, response.Header, nil, &Error{PermissionDenied, "Silo denied " + purpose + " for the selected profile"}
 	case http.StatusTooManyRequests:
-		return response.StatusCode, &Error{RateLimited, "Silo " + purpose + " reached its request limit; try again"}
+		return response.StatusCode, response.Header, nil, &Error{RateLimited, "Silo " + purpose + " reached its request limit; try again"}
 	default:
 		if response.StatusCode >= 500 || response.StatusCode == http.StatusRequestTimeout {
-			return response.StatusCode, &Error{Temporary, "Silo " + purpose + " is temporarily unavailable"}
+			return response.StatusCode, response.Header, nil, &Error{Temporary, "Silo " + purpose + " is temporarily unavailable"}
 		}
-		return response.StatusCode, &Error{Permanent, "Silo rejected " + purpose + "; check the server URL and profile"}
+		return response.StatusCode, response.Header, nil, &Error{Permanent, "Silo rejected " + purpose + "; check the server URL and profile"}
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
-	if err != nil || int64(len(body)) > limit || json.Unmarshal(body, target) != nil {
-		return response.StatusCode, &Error{Temporary, "Silo returned an unreadable " + purpose + " response"}
+	if err != nil {
+		return response.StatusCode, response.Header, nil, &Error{Temporary, "Silo returned an unreadable " + purpose + " response"}
 	}
-	return response.StatusCode, nil
+	return response.StatusCode, response.Header, body, nil
 }
