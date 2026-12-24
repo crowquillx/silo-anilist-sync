@@ -11,10 +11,11 @@ import (
 	"github.com/crowquillx/silo-anilist-sync/anilist"
 )
 
-// maxAnimePerRead is how many anime one read covers. They stay locked until
-// written, so it also bounds how long a play that finishes meanwhile waits:
-// one read and twelve paced writes, well under Silo's 120 s call deadline. Two
-// reads cover a full batch of max_batch_size events.
+// maxAnimePerRead is how many anime one page read covers. Those already on the
+// list stay locked until written, so it also bounds how long a play that
+// finishes meanwhile waits: one read and twelve paced writes, well under
+// Silo's 120 s call deadline. Two reads cover a full batch of max_batch_size
+// events.
 const maxAnimePerRead = 12
 
 // errDeferred marks an anime the call has no time left for.
@@ -92,15 +93,20 @@ func (b *exportBatch) applyAnime(ctx context.Context, ids []int) error {
 	defer unlock(ids...)
 	entries, failed := make(map[int]*anilist.MediaEntry), make(map[int]error)
 	if err == nil {
-		entries, failed, err = b.read(ctx, ids)
+		entries, err = b.read(ctx, ids)
 	}
 	if isInvalidCredential(err) {
 		return err
 	}
+	var alone []int
 	if err != nil {
 		for _, id := range ids {
 			failed[id] = err
 		}
+	} else if alone = b.readAlone(ids, entries); len(alone) > 0 {
+		// Nothing read for these is used, so others may have them meanwhile.
+		unlock(alone...)
+		ids = slices.DeleteFunc(slices.Clone(ids), func(id int) bool { return slices.Contains(alone, id) })
 	}
 
 	var order []int
@@ -155,6 +161,11 @@ func (b *exportBatch) applyAnime(ctx context.Context, ids []int) error {
 			}
 		}
 	}
+	for _, id := range alone {
+		if err := b.applyAnime(ctx, []int{id}); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -178,41 +189,36 @@ func (b *exportBatch) lock(ctx context.Context, ids []int) (func(...int), error)
 	return unlock, err
 }
 
-// read returns the anime's entries, and an error for each it could not read.
-func (b *exportBatch) read(ctx context.Context, ids []int) (map[int]*anilist.MediaEntry, map[int]error, error) {
-	entries, failed := make(map[int]*anilist.MediaEntry), make(map[int]error)
-	if len(ids) > 1 {
-		page, err := b.client.ReadMediaEntries(ctx, ids)
-		// An error that retrying cannot fix would reject every event, so it
-		// has to come from the anime's own read below.
-		if err != nil && faultFromError(err).GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT {
-			return entries, failed, err
-		}
-		if err == nil {
-			entries = page
-		}
+// read returns the anime's entries. Several are read as a page, which can lack
+// some of them.
+func (b *exportBatch) read(ctx context.Context, ids []int) (map[int]*anilist.MediaEntry, error) {
+	if len(ids) == 1 {
+		entry, err := b.client.ReadMediaEntry(ctx, ids[0])
+		return map[int]*anilist.MediaEntry{ids[0]: entry}, err
 	}
-	// AniList does not say why a page lacks an anime. Reading it on its own
-	// gives the reason, or the entry.
+	entries, err := b.client.ReadMediaEntries(ctx, ids)
+	// An error that retrying cannot fix would reject every event, so it has to
+	// come from an anime's own read.
+	if err != nil && faultFromError(err).GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT {
+		return nil, nil
+	}
+	return entries, err
+}
+
+// readAlone returns the anime to read and write one at a time after the
+// others: those the page did not show with an entry, and those an event
+// reaches only after such an anime.
+func (b *exportBatch) readAlone(ids []int, entries map[int]*anilist.MediaEntry) []int {
+	var alone []int
 	for _, id := range ids {
-		if entries[id] != nil {
-			continue
+		if entries[id] == nil || slices.ContainsFunc(b.exports, func(e *plannedExport) bool {
+			return e.err == nil && slices.Contains(e.ids, id) &&
+				slices.ContainsFunc(e.ids, func(other int) bool { return other < id && slices.Contains(alone, other) })
+		}) {
+			alone = append(alone, id)
 		}
-		if len(ids) > 1 && deadlineTooClose(ctx, b.client, 1) {
-			failed[id] = errDeferred
-			continue
-		}
-		entry, err := b.client.ReadMediaEntry(ctx, id)
-		if isInvalidCredential(err) {
-			return entries, failed, err
-		}
-		if err != nil {
-			failed[id] = err
-			continue
-		}
-		entries[id] = entry
 	}
-	return entries, failed, nil
+	return alone
 }
 
 func (b *exportBatch) change(entry *anilist.MediaEntry, event *pluginv1.WatchSyncEvent, progress int) (bool, error) {

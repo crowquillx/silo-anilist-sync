@@ -37,7 +37,6 @@ type MediaEntry struct {
 }
 
 type mediaNode struct {
-	ID             int             `json:"id"`
 	Episodes       *int            `json:"episodes"`
 	MediaListEntry *mediaListEntry `json:"mediaListEntry"`
 }
@@ -62,9 +61,29 @@ func (c *Client) ReadMediaEntry(ctx context.Context, mediaID int) (*MediaEntry, 
 	return newMediaEntry(mediaID, response.Data.Media), nil
 }
 
+// pageEntry is a list entry as a page shows it. Nil is a field the page does
+// not give, which must not pass for a zero.
+type pageEntry struct {
+	ID       *int     `json:"id"`
+	Progress *int     `json:"progress"`
+	Status   *string  `json:"status"`
+	Repeat   *int     `json:"repeat"`
+	Score    *float64 `json:"score"`
+}
+
+// complete returns the entry, or nil when the page lacks any of it.
+func (e *pageEntry) complete() *mediaListEntry {
+	if e == nil || e.ID == nil || *e.ID < 1 || e.Progress == nil || e.Status == nil || *e.Status == "" || e.Repeat == nil || e.Score == nil {
+		return nil
+	}
+	return &mediaListEntry{ID: *e.ID, Progress: *e.Progress, Status: *e.Status, Repeat: *e.Repeat, Score: *e.Score}
+}
+
 // ReadMediaEntries reads up to MaxPageMedia anime with one request, which
-// AniList's rate limit counts once. AniList leaves out an anime it does not
-// have without an error, so that anime is missing from the result.
+// AniList's rate limit counts once. The result has only the anime the page
+// shows once and with a complete list entry. The page does not say why
+// anything else is missing, and taking a listed anime for a new one would
+// overwrite its entry, so ReadMediaEntry has to read the others.
 func (c *Client) ReadMediaEntries(ctx context.Context, mediaIDs []int) (map[int]*MediaEntry, error) {
 	if c.AccessToken == "" {
 		return nil, errNoToken()
@@ -75,7 +94,11 @@ func (c *Client) ReadMediaEntries(ctx context.Context, mediaIDs []int) (map[int]
 	var response struct {
 		Data struct {
 			Page struct {
-				Media []mediaNode `json:"media"`
+				Media []struct {
+					ID             int        `json:"id"`
+					Episodes       *int       `json:"episodes"`
+					MediaListEntry *pageEntry `json:"mediaListEntry"`
+				} `json:"media"`
 			} `json:"Page"`
 		} `json:"data"`
 	}
@@ -83,8 +106,15 @@ func (c *Client) ReadMediaEntries(ctx context.Context, mediaIDs []int) (map[int]
 		return nil, err
 	}
 	entries := make(map[int]*MediaEntry, len(mediaIDs))
-	for _, node := range response.Data.Page.Media {
-		entries[node.ID] = newMediaEntry(node.ID, node)
+	rows := make(map[int]int, len(mediaIDs))
+	for _, row := range response.Data.Page.Media {
+		rows[row.ID]++
+		entry := row.MediaListEntry.complete()
+		if entry == nil || rows[row.ID] > 1 {
+			delete(entries, row.ID)
+			continue
+		}
+		entries[row.ID] = newMediaEntry(row.ID, mediaNode{Episodes: row.Episodes, MediaListEntry: entry})
 	}
 	return entries, nil
 }

@@ -27,10 +27,10 @@ const (
 	// deferredRetryAfter is when Silo should send events deferred because
 	// the call ran out of time.
 	deferredRetryAfter = 30 * time.Second
-	// resolveTime is how long a call may take to map its events before it
-	// starts on AniList with those it has. Every event is mapped before the
-	// first request, so a mapping service or Silo that hangs must not use up
-	// the whole call.
+	// resolveTime is how long a call may take to check and map its events
+	// before it starts on AniList with those it has. All of that comes before
+	// the first request, so a mapping service or Silo that hangs or refuses
+	// must not use up the whole call. Loading the mapping data is not counted.
 	resolveTime = 45 * time.Second
 )
 
@@ -49,9 +49,16 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 	pendingKeys, behaviors := s.notePendingCompletions(ctx, userID, events, behavior)
 	needsMapping := false
 	var verifiedKeys []string
+	resolveUntil := time.Now().Add(resolveTime)
 	for i, event := range events {
 		var err error
-		verified[i], err = verifyZeroStop(ctx, auth, event)
+		if isZeroStop(auth, event) {
+			if time.Now().After(resolveUntil) {
+				results[i] = deferredResult(event.GetEventId())
+				continue
+			}
+			verified[i], err = waitOutRefusals(ctx, resolveUntil, func() (bool, error) { return verifyZeroStop(ctx, auth, event) })
+		}
 		if err != nil {
 			results[i] = siloVerificationErrorResult(event.GetEventId(), err)
 			continue
@@ -68,17 +75,18 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 	var client *anilist.Client
 	if needsMapping {
 		var err error
+		loadStart := time.Now()
 		dataset, err = s.mappings.Dataset(ctx)
+		resolveUntil = resolveUntil.Add(time.Since(loadStart))
 		if err != nil {
 			return &pluginv1.WatchSyncApplyEventsResponse{Fault: faultFromError(err)}, nil
 		}
 		client = anilist.NewClient(auth.GetCredentials().GetAccessToken(), s.anilistHTTP)
 	}
-	shoko := s.exportShokoLookup(auth)
+	shoko := s.exportShokoLookup(auth, resolveUntil)
 	batch := &exportBatch{client: client, locks: &s.entryLocks, userID: userID, onlyExisting: behavior.onlyExistingEntries}
 	planned := make([]*plannedExport, len(events))
 	reachesAniList := make([]bool, len(events))
-	resolveStart := time.Now()
 	deferred := false
 	for i, event := range events {
 		if results[i] == nil {
@@ -86,7 +94,7 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 			// Silo gives each call a deadline. Events that may not finish in
 			// time are handed back as rate limited, so Silo sends them again
 			// shortly without counting them as failures.
-			deferred = deferred || (reachesAniList[i] && (deadlineTooClose(ctx, client, requestsPerEvent) || time.Since(resolveStart) > resolveTime))
+			deferred = deferred || (reachesAniList[i] && (deadlineTooClose(ctx, client, requestsPerEvent) || time.Now().After(resolveUntil)))
 			if deferred && reachesAniList[i] {
 				results[i] = deferredResult(event.GetEventId())
 				continue

@@ -155,8 +155,9 @@ func siloConnectionKey(config silostate.Config) string {
 }
 
 // exportShokoLookup returns how a batch reads its episodes' files, or nil for
-// a connection without Silo access.
-func (s *server) exportShokoLookup(auth *pluginv1.WatchSyncAuthenticatedContext) shokoLookup {
+// a connection without Silo access. A read Silo refuses for its request limit
+// is made again until the given time.
+func (s *server) exportShokoLookup(auth *pluginv1.WatchSyncAuthenticatedContext, until time.Time) shokoLookup {
 	if auth.GetCapabilityId() != siloVerifiedCapability {
 		return nil
 	}
@@ -169,7 +170,11 @@ func (s *server) exportShokoLookup(auth *pluginv1.WatchSyncAuthenticatedContext)
 		if cached, ok := cache.get(key); ok {
 			return cached, nil
 		}
-		names, found, err := client.FileNames(ctx, mediaItemID)
+		found := false
+		names, err := waitOutRefusals(ctx, until, func() (names []string, err error) {
+			names, found, err = client.FileNames(ctx, mediaItemID)
+			return names, err
+		})
 		if err != nil {
 			return shokoEpisode{}, err
 		}
