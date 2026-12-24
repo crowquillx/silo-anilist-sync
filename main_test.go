@@ -144,7 +144,7 @@ func TestManifestAdvertisesWatchedImportAndDeviceCodeConfiguration(t *testing.T)
 		descriptor := capability.GetWatchSyncProvider()
 		if !descriptor.GetImportWatched() || !descriptor.GetScrobblePlayback() ||
 			!descriptor.GetImportRatings() || !descriptor.GetExportRatings() || descriptor.GetSyncDropped() ||
-			descriptor.GetMaxBatchSize() != 10 {
+			descriptor.GetMaxBatchSize() != 24 {
 			t.Fatalf("%s descriptor = %#v", capability.GetId(), descriptor)
 		}
 		requiresWatched := descriptor.GetRatingExportRequiresWatched()
@@ -401,15 +401,10 @@ func TestOnlyExistingEntriesAppliesMixedTargets(t *testing.T) {
 			return
 		}
 		queries++
-		if request.Variables["id"] == float64(10) {
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Media": map[string]any{
-				"episodes": 12, "mediaListEntry": nil,
-			}}})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Media": map[string]any{
-			"episodes": 12, "mediaListEntry": map[string]any{"id": 11, "progress": 1, "status": "CURRENT"},
-		}}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Page": map[string]any{"media": []any{
+			map[string]any{"id": 10, "episodes": 12, "mediaListEntry": nil},
+			map[string]any{"id": 11, "episodes": 12, "mediaListEntry": map[string]any{"id": 11, "progress": 1, "status": "CURRENT"}},
+		}}}})
 	}))
 	defer upstream.Close()
 	client := anilist.NewClient("token", upstream.Client())
@@ -435,8 +430,8 @@ func TestOnlyExistingEntriesAppliesMixedTargets(t *testing.T) {
 	if result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
 		t.Fatalf("status = %v, want applied; fault = %#v", result.GetStatus(), result.GetFault())
 	}
-	if queries != 2 || mutations != 1 {
-		t.Fatalf("AniList requests = %d queries, %d mutations; want 2 queries and 1 mutation", queries, mutations)
+	if queries != 1 || mutations != 1 {
+		t.Fatalf("AniList requests = %d queries, %d mutations; want 1 query and 1 mutation", queries, mutations)
 	}
 }
 

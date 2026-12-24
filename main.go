@@ -35,6 +35,11 @@ type server struct {
 	// pending remembers finished plays not yet applied. A nil pending
 	// remembers nothing.
 	pending *pendingCompletions
+	// entryLocks keeps overlapping calls off each other's list entries.
+	entryLocks entryLocks
+	// anilistHTTP sends exports. Nil uses the client every call shares, with
+	// its pacing.
+	anilistHTTP *http.Client
 
 	importsOnce sync.Once
 	imports     *importCache
