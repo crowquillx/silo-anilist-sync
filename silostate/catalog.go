@@ -67,7 +67,7 @@ func (c *Client) FileNames(ctx context.Context, itemID string) ([]string, bool, 
 	if !c.validID(itemID) {
 		return nil, false, &Error{InvalidConfig, "Silo catalog lookup requires an exact media item ID"}
 	}
-	ctx, cancel := contextWithRequestTimeout(ctx)
+	ctx, cancel := c.withRequestTimeout(ctx)
 	defer cancel()
 	names, found, err := c.fileNamesAs(ctx, c.config.ProfileID, itemID)
 	if err != nil || !found || !anyEmpty(names) {
@@ -175,7 +175,7 @@ func (c *Client) Seasons(ctx context.Context, seriesID string) ([]int, bool, err
 		} `json:"items"`
 		Page *page `json:"page"`
 	}
-	ctx, cancel := contextWithRequestTimeout(ctx)
+	ctx, cancel := c.withRequestTimeout(ctx)
 	defer cancel()
 	status, err := c.getJSON(ctx, "/api/v2/catalog/series/"+url.PathEscape(seriesID)+"/seasons", nil, &response, lookupPurpose, catalogResponseBytes)
 	if err != nil {
@@ -215,7 +215,7 @@ func (c *Client) Episodes(ctx context.Context, seriesID string, season int) ([]E
 			Items []Episode `json:"items"`
 			Page  *page     `json:"page"`
 		}
-		reqCtx, cancel := contextWithRequestTimeout(ctx)
+		reqCtx, cancel := c.withRequestTimeout(ctx)
 		status, err := c.getJSON(reqCtx, path, query, &response, lookupPurpose, catalogResponseBytes)
 		cancel()
 		if err != nil {
@@ -238,7 +238,7 @@ func (c *Client) Episodes(ctx context.Context, seriesID string, season int) ([]E
 }
 
 func (c *Client) getPage(ctx context.Context, path string, query url.Values, target any) error {
-	ctx, cancel := contextWithRequestTimeout(ctx)
+	ctx, cancel := c.withRequestTimeout(ctx)
 	defer cancel()
 	status, err := c.getJSON(ctx, path, query, target, lookupPurpose, catalogResponseBytes)
 	if err != nil {
@@ -264,6 +264,12 @@ func nextCursor(p *page, current string) (string, bool, error) {
 	return next, false, nil
 }
 
-func contextWithRequestTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+// withRequestTimeout bounds one catalog read. A paced read also waits for its
+// turn and for retries, so there only the HTTP client's timeout applies, to
+// each request on its own.
+func (c *Client) withRequestTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if c.pacer != nil {
+		return ctx, func() {}
+	}
 	return context.WithTimeout(ctx, catalogRequestTimeout)
 }
