@@ -69,6 +69,17 @@ func newPlayRetries(s *server) *playRetries {
 		}}
 }
 
+// alreadyRetried reports whether an event is a play that the plugin has
+// delivered itself since Silo was told it failed.
+func (s *server) alreadyRetried(ctx context.Context, userID int, event *pluginv1.WatchSyncEvent) bool {
+	switch event.GetOperation() {
+	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP,
+		pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED:
+		return s.pending.isSettled(ctx, pendingKey(userID, event))
+	}
+	return false
+}
+
 // retryableFault reports whether trying again later can help.
 func retryableFault(fault *pluginv1.WatchSyncFault) bool {
 	code := fault.GetCode()

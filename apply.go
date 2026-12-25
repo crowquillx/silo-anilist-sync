@@ -209,17 +209,6 @@ func (s *server) notePendingCompletions(ctx context.Context, userID int, events 
 	return keys, behaviors
 }
 
-// alreadyRetried reports whether an event is a play that the plugin has
-// delivered itself since Silo was told it failed.
-func (s *server) alreadyRetried(ctx context.Context, userID int, event *pluginv1.WatchSyncEvent) bool {
-	switch event.GetOperation() {
-	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP,
-		pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED:
-		return s.pending.isSettled(ctx, pendingKey(userID, event))
-	}
-	return false
-}
-
 // deadlineTooClose reports whether the given AniList requests might not finish
 // before the call's deadline, given the pacing ahead of them.
 func deadlineTooClose(ctx context.Context, client *anilist.Client, requests int) bool {
