@@ -15,8 +15,8 @@ const (
 	defaultKeyLimit = 20
 	// A pacer keeps to half the key's limit. The other half stays free for the
 	// watched checks and the file reads of exports, which use the same key and
-	// are not paced: at the default limit, that is an export batch's ten file
-	// reads even within one second.
+	// are not paced: at the default limit, ten a second. An
+	// export batch can need more, so exports wait out a 429 themselves.
 	pacedShare = 0.5
 
 	// maxPacedFailures and maxPacedRefusals bound how often one read is sent

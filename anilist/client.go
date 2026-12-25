@@ -74,26 +74,6 @@ type graphQLError struct {
 	Message string `json:"message"`
 }
 
-type mediaListEntry struct {
-	ID       int     `json:"id"`
-	Progress int     `json:"progress"`
-	Status   string  `json:"status"`
-	Repeat   int     `json:"repeat"`
-	Score    float64 `json:"score"`
-}
-
-type mediaResponse struct {
-	Data struct {
-		Media struct {
-			Episodes       *int            `json:"episodes"`
-			MediaListEntry *mediaListEntry `json:"mediaListEntry"`
-		} `json:"Media"`
-	} `json:"data"`
-	Errors []graphQLError `json:"errors"`
-}
-
-const mediaQuery = `query ($id: Int!) { Media(id: $id, type: ANIME) { episodes mediaListEntry { id progress status repeat score(format: POINT_100) } } }`
-
 type ListEntry struct {
 	ID        int
 	MediaID   int
@@ -177,12 +157,12 @@ func SharedRateStatus() RateStatus {
 }
 
 // EstimatedDelay is how long the given number of requests would take to
-// start on the shared limiter from now.
-func EstimatedDelay(requests int) time.Duration {
+// start from now at the client's pacing.
+func (c *Client) EstimatedDelay(requests int) time.Duration {
 	if requests < 1 {
 		return 0
 	}
-	l := sharedRateLimiter
+	l := c.limiter
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	wait := max(0, time.Until(l.next))
@@ -364,164 +344,6 @@ func (c *Client) ListEntries(ctx context.Context, userID int) ([]ListEntry, erro
 	return entries, nil
 }
 
-func (c *Client) AdvanceProgress(ctx context.Context, mediaID, progress int) error {
-	_, err := c.advanceProgress(ctx, mediaID, progress, false)
-	return err
-}
-
-// AdvanceProgressIfExisting advances progress only when the authenticated
-// AniList user already has a list entry for the anime. It returns whether a
-// SaveMediaListEntry mutation was applied.
-func (c *Client) AdvanceProgressIfExisting(ctx context.Context, mediaID, progress int) (bool, error) {
-	return c.advanceProgress(ctx, mediaID, progress, true)
-}
-
-func (c *Client) advanceProgress(ctx context.Context, mediaID, progress int, onlyExisting bool) (bool, error) {
-	if c.AccessToken == "" {
-		return false, errNoToken()
-	}
-	if progress < 1 {
-		return false, nil
-	}
-	var current mediaResponse
-	if err := c.do(ctx, mediaQuery, map[string]any{"id": mediaID}, &current); err != nil {
-		return false, err
-	}
-	entry := current.Data.Media.MediaListEntry
-	if entry == nil && onlyExisting {
-		return false, nil
-	}
-	episodes := current.Data.Media.Episodes
-	if episodes != nil && *episodes > 0 && progress > *episodes {
-		return false, &MismatchError{Message: fmt.Sprintf("mapped progress %d exceeds AniList episode count %d", progress, *episodes)}
-	}
-	final := episodes != nil && progress == *episodes
-	if entry == nil {
-		status := "CURRENT"
-		if final {
-			status = "COMPLETED"
-		}
-		mutation := `mutation ($mediaId: Int!, $progress: Int!, $status: MediaListStatus!) { SaveMediaListEntry(mediaId: $mediaId, progress: $progress, status: $status) { id } }`
-		if err := c.do(ctx, mutation, map[string]any{"mediaId": mediaID, "progress": progress, "status": status}, &struct{}{}); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-	if entry.Status == "COMPLETED" || entry.Progress >= progress {
-		return false, nil
-	}
-	variables := map[string]any{"id": entry.ID, "progress": progress}
-	status := nextStatus(entry.Status, final)
-	if status != entry.Status {
-		variables["status"] = status
-	}
-	// Finishing a rewatch completes the entry and counts the rewatch, the
-	// way AniList's own list editor does.
-	if entry.Status == "REPEATING" && final {
-		variables["repeat"] = entry.Repeat + 1
-	}
-	if err := c.saveEntry(ctx, variables); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-// nextStatus is the list status after watching more of an entry. Watching a
-// planned, paused or dropped anime resumes it, and the final episode
-// completes it.
-func nextStatus(status string, final bool) string {
-	switch status {
-	case "PLANNING", "PAUSED", "DROPPED", "CURRENT":
-		if final {
-			return "COMPLETED"
-		}
-		return "CURRENT"
-	case "REPEATING":
-		if final {
-			return "COMPLETED"
-		}
-	}
-	return status
-}
-
-// saveEntry updates an existing list entry with the given fields. Only
-// fields present in variables change.
-func (c *Client) saveEntry(ctx context.Context, variables map[string]any) error {
-	params := []string{"$id: Int!"}
-	args := []string{"id: $id"}
-	for _, field := range []struct{ name, kind string }{
-		{"progress", "Int"}, {"status", "MediaListStatus"}, {"repeat", "Int"}, {"scoreRaw", "Int"},
-	} {
-		if _, ok := variables[field.name]; ok {
-			params = append(params, "$"+field.name+": "+field.kind+"!")
-			args = append(args, field.name+": $"+field.name)
-		}
-	}
-	mutation := "mutation (" + strings.Join(params, ", ") + ") { SaveMediaListEntry(" + strings.Join(args, ", ") + ") { id } }"
-	return c.do(ctx, mutation, variables, &struct{}{})
-}
-
-// SetScore sets an anime's score from a 1 to 10 rating. Without a list
-// entry it adds the anime as completed, because Silo sends a new rating only
-// after the title was watched. It reports whether AniList changed.
-func (c *Client) SetScore(ctx context.Context, mediaID, rating int, onlyExisting bool) (bool, error) {
-	if c.AccessToken == "" {
-		return false, errNoToken()
-	}
-	if rating < 1 || rating > 10 {
-		return false, &MismatchError{Message: fmt.Sprintf("rating %d is outside 1 to 10", rating)}
-	}
-	var current mediaResponse
-	if err := c.do(ctx, mediaQuery, map[string]any{"id": mediaID}, &current); err != nil {
-		return false, err
-	}
-	scoreRaw := rating * 10
-	entry := current.Data.Media.MediaListEntry
-	if entry == nil {
-		if onlyExisting {
-			return false, nil
-		}
-		variables := map[string]any{"mediaId": mediaID, "status": "COMPLETED", "scoreRaw": scoreRaw}
-		params, args := "$mediaId: Int!, $status: MediaListStatus!, $scoreRaw: Int!", "mediaId: $mediaId, status: $status, scoreRaw: $scoreRaw"
-		if episodes := current.Data.Media.Episodes; episodes != nil && *episodes > 0 {
-			variables["progress"] = *episodes
-			params += ", $progress: Int!"
-			args += ", progress: $progress"
-		}
-		mutation := "mutation (" + params + ") { SaveMediaListEntry(" + args + ") { id } }"
-		if err := c.do(ctx, mutation, variables, &struct{}{}); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-	if RatingFromScore(entry.Score) == rating {
-		return false, nil
-	}
-	if err := c.saveEntry(ctx, map[string]any{"id": entry.ID, "scoreRaw": scoreRaw}); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-// RemoveScore clears an anime's score. It reports whether AniList changed.
-func (c *Client) RemoveScore(ctx context.Context, mediaID int) (bool, error) {
-	if c.AccessToken == "" {
-		return false, errNoToken()
-	}
-	var current mediaResponse
-	if err := c.do(ctx, mediaQuery, map[string]any{"id": mediaID}, &current); err != nil {
-		return false, err
-	}
-	entry := current.Data.Media.MediaListEntry
-	if entry == nil || entry.Score <= 0 {
-		return false, nil
-	}
-	if err := c.saveEntry(ctx, map[string]any{"id": entry.ID, "scoreRaw": 0}); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
 // RatingFromScore converts a 100-point AniList score to Silo's 1 to 10
 // rating, rounding half up. An unscored entry is 0.
 func RatingFromScore(score float64) int {
@@ -530,10 +352,6 @@ func RatingFromScore(score float64) int {
 	}
 	rating := int(math.Floor(score/10 + 0.5))
 	return min(10, max(1, rating))
-}
-
-func errNoToken() error {
-	return &Error{Status: http.StatusUnauthorized, Message: "AniList access token is not configured", InvalidToken: true}
 }
 
 func isInvalidToken(message string) bool {
