@@ -648,6 +648,48 @@ func TestFailedWriteRetriesOnlyTheEventsRelyingOnIt(t *testing.T) {
 	}
 }
 
+// When AniList refuses what several events add up to, each is tried alone. What
+// it would have changed together with the others no longer counts.
+func TestRefusedWriteIsSplitIntoItsEvents(t *testing.T) {
+	fake := &batchAniList{episodes: map[int]int{50: 1}, list: map[int]*listedAnime{50: {id: 550, status: "PLANNING", score: 90}}}
+	fake.fail = func(_ int, request graphQLRequest) (int, string, bool) {
+		if strings.Contains(request.Query, "SaveMediaListEntry") {
+			return http.StatusBadRequest, "validation", false
+		}
+		return 0, "", false
+	}
+	play := movieRatingEvent("play", "50", pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED, 0)
+	play.Origin = pluginv1.WatchSyncOrigin_WATCH_SYNC_ORIGIN_PLAYBACK_COMPLETION
+	set := pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SET_RATING
+	// The last rating changes the entry back after the other one, but alone
+	// it finds the score already there.
+	response := applyBatch(t, newBatchServer(fake), context.Background(), play, movieRatingEvent("lower", "50", set, 8), movieRatingEvent("back", "50", set, 9))
+	wantStatuses(t, response, statusRejected, statusRejected, statusNoChange)
+	if reads, writes := fake.count(); reads != 4 || writes != 3 {
+		t.Fatalf("%d reads and %d writes, want all three together, then each alone", reads, writes)
+	}
+}
+
+// While AniList fails, a call repeats one write and not one for every anime.
+func TestFailedWriteIsRepeatedOncePerCall(t *testing.T) {
+	fake := &batchAniList{episodes: map[int]int{1: 12, 2: 12, 3: 12}, list: map[int]*listedAnime{}}
+	fake.fail = func(_ int, request graphQLRequest) (int, string, bool) {
+		if strings.Contains(request.Query, "SaveMediaListEntry") {
+			return http.StatusBadGateway, "bad gateway", false
+		}
+		return 0, "", false
+	}
+	srv := newBatchServer(fake)
+	events := []*pluginv1.WatchSyncEvent{showEvent("first", 1, 1), showEvent("second", 2, 1), showEvent("third", 3, 1)}
+	for call := range 2 {
+		fake.requests = nil
+		wantStatuses(t, applyBatch(t, srv, context.Background(), events...), statusRetry, statusRetry, statusRetry)
+		if reads, writes := fake.count(); reads != 4 || writes != 4 {
+			t.Fatalf("call %d: %d reads and %d writes, want 4 of each", call, reads, writes)
+		}
+	}
+}
+
 func TestTokenRejectedMidBatchKeepsUnfinishedPlays(t *testing.T) {
 	fake := &batchAniList{episodes: map[int]int{1: 12, 2: 12}, list: map[int]*listedAnime{1: {id: 501, status: "CURRENT"}, 2: {id: 502, status: "CURRENT"}}}
 	fake.fail = func(n int, _ graphQLRequest) (int, string, bool) {

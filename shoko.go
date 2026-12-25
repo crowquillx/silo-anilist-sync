@@ -127,10 +127,7 @@ func shokoTargets(ctx context.Context, dataset mapping.Catalog, anime string, se
 		return nil, nil
 	}
 	targets, err := dataset.ResolveAniDB(ctx, anime, scope, number)
-	if err != nil {
-		return nil, err
-	}
-	return targetsMap(targets), nil
+	return awaitAnimap(dataset, targetsMap(targets), err)
 }
 
 // shokoMappingMessage explains why a VFS episode was not synced.

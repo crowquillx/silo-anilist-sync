@@ -74,6 +74,9 @@ func parseAnimeLists(data []byte) (AnimeListsDataset, error) {
 			return nil, err
 		}
 	}
+	if len(dataset) < MinRows.AnimeLists {
+		return nil, fmt.Errorf("Anime-Lists maps only %d descriptors, fewer than %d", len(dataset), MinRows.AnimeLists)
+	}
 	return dataset, nil
 }
 

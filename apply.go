@@ -350,7 +350,24 @@ func resolveTargets(ctx context.Context, dataset mapping.Catalog, media *pluginv
 	default:
 		return nil, fmt.Errorf("unsupported watch media type %q", media.GetMediaType())
 	}
-	return convergedMappings(ctx, dataset, ids, season, episode)
+	targets, err := convergedMappings(ctx, dataset, ids, season, episode)
+	if season >= 0 && strings.TrimSpace(ids["tvdb"]) == "" || season < 0 && strings.TrimSpace(ids["tmdb"]) == "" {
+		return targets, err // animap has no TMDB shows and no IMDb IDs
+	}
+	return awaitAnimap(dataset, targets, err)
+}
+
+// awaitAnimap replaces the lack of a mapping with a temporary error while
+// animap, which may have one, has never loaded. Silo sends the event again,
+// up to five times. animap only fills in, so a mapping found is used as it is.
+func awaitAnimap(dataset mapping.Catalog, targets map[int]int, err error) (map[int]int, error) {
+	var temporary *mapping.TemporaryError
+	if len(targets) == 0 && !errors.As(err, &temporary) {
+		if unavailable := dataset.AnimapUnavailable(); unavailable != nil {
+			return nil, unavailable
+		}
+	}
+	return targets, err
 }
 
 // convergedMappings resolves a show episode or movie by its TVDB and TMDB
