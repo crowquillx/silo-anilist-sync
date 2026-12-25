@@ -36,8 +36,10 @@ const (
 )
 
 // Pacer keeps long background readings under the request limit of the Silo
-// API key they share. Silo reports the limit with every answer, and reports
-// none when limiting is off, in which case nothing is held back.
+// API key they share. Silo's v2 API does not tell the limit, so nothing is held
+// back until it first refuses a request. From then on the pace is half the
+// default limit. A limit that a proxy or another version reports is used
+// instead.
 type Pacer struct {
 	backoff time.Duration
 
@@ -84,7 +86,7 @@ func (p *Pacer) wait(ctx context.Context) error {
 	}
 }
 
-// accepted learns the key's limit from a successful answer.
+// accepted learns the key's limit from a successful answer, if that tells it.
 func (p *Pacer) accepted(header http.Header) {
 	limit, err := strconv.Atoi(header.Get("X-RateLimit-Limit"))
 	p.mu.Lock()
@@ -95,7 +97,7 @@ func (p *Pacer) accepted(header http.Header) {
 	case err == nil && limit == 0:
 		p.interval = paceInterval(slowKeyLimit)
 	case p.refused:
-		// There is a limit after all, such as a proxy's.
+		// There is a limit, though the answer does not tell it.
 		p.interval = paceInterval(defaultKeyLimit)
 	default:
 		p.interval = 0
