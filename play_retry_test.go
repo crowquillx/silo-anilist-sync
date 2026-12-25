@@ -595,7 +595,6 @@ func TestRetriesKeepThePluginRunningOnlyWhileTheyLast(t *testing.T) {
 func TestStuckRetryEndsAfterItsTimeLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rig := newRetryRig(func(string) *pluginv1.WatchSyncFault { return temporaryFault() })
-		rig.silo(completedStop("a", 3))
 		started := time.Now()
 		var took time.Duration
 		apply := rig.r.apply
@@ -608,6 +607,7 @@ func TestStuckRetryEndsAfterItsTimeLimit(t *testing.T) {
 			}
 			return apply(ctx, req)
 		}
+		rig.silo(completedStop("a", 3))
 		rig.sleep(5 * time.Minute)
 		if took != playRetryCall || !slices.Equal(rig.applied, []string{"a"}) {
 			t.Fatalf("the try took %v, applied = %v", took, rig.applied)
