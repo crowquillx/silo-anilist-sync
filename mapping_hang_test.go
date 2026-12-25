@@ -137,6 +137,10 @@ func TestHangingSiloLeavesTheCallTimeToAnswer(t *testing.T) {
 			}))
 			defer silo.Close()
 			srv, _ := host.start(t, dir)
+			if age > confirmed {
+				srv.mappings.LoadSaved() // the check at start
+				time.Sleep(2 * confirmed)
+			}
 			auth := authContext("7")
 			auth.CapabilityId = siloVerifiedCapability
 			auth.Credentials.SecretAttributes = map[string]string{"silo.base_url": silo.URL, "silo.api_key": "key", "silo.profile_id": "profile"}

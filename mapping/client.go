@@ -425,10 +425,10 @@ func NewClient(httpClient *http.Client) *Client {
 // from their saved copies first and checked for a new file at start and then
 // once a day, in the background. A request waits for a dataset it has no
 // usable copy of, and up to answerWait for the host to confirm a held copy or
-// else for the changed file, only as long as its own deadline allows. A failed download keeps the
-// previous copy and is not retried until its backoff passes, so an outage of
-// the mapping host does not stall every request behind a download that will
-// fail again. animap is not downloaded here: WarmAnimap keeps it current, and
+// else for the changed file, only as long as its own deadline allows. A failed
+// download keeps the previous copy and is not retried until its backoff
+// passes, so an outage of the mapping host does not stall every request behind
+// a download that will fail again. animap is not downloaded here: WarmAnimap keeps it current, and
 // the catalog uses whatever copy it holds.
 func (c *Client) Dataset(ctx context.Context) (Catalog, error) {
 	c.mu.Lock()
