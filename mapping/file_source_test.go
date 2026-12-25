@@ -1,6 +1,7 @@
 package mapping
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -899,11 +900,11 @@ func TestRefusedFileKeepsTheSavedCopy(t *testing.T) {
 	client := host.client(dir, fileTestStart.Add(25*time.Hour))
 	read := client.aniBridge.parse
 	client.aniBridge.parse = func(r io.Reader) (func() int, error) {
-		install, err := read(r)
-		if err == nil && host.plain.Load()+host.requests.Load() > 0 {
-			return nil, errors.New("too few rows")
+		data, err := io.ReadAll(r)
+		if err != nil || string(data) == bridgeNew {
+			return nil, errors.Join(err, errors.New("too few rows"))
 		}
-		return install, err
+		return read(bytes.NewReader(data))
 	}
 	if got := movieTarget(t, client); got != 2 {
 		t.Fatalf("target = %d, want the good copy's", got)

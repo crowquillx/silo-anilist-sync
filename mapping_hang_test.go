@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -130,9 +131,9 @@ func TestHangingSiloLeavesTheCallTimeToAnswer(t *testing.T) {
 		dir := t.TempDir()
 		synctest.Test(t, func(t *testing.T) {
 			host := oldCopy(t, dir, age)
-			asked := 0
+			var asked atomic.Int32
 			silo := testhttp.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-				asked++
+				asked.Add(1)
 				<-r.Context().Done()
 			}))
 			defer silo.Close()
@@ -158,8 +159,8 @@ func TestHangingSiloLeavesTheCallTimeToAnswer(t *testing.T) {
 				t.Fatal(err)
 			}
 			applied, deferred, failed, _ := outcomes(response)
-			if took := time.Since(started); took > time.Minute || applied != 1 || deferred == 0 || failed != asked || failed+deferred != 20 {
-				t.Errorf("copy checked %s ago: %d applied, %d deferred and %d failed after %d lookups and %s", age, applied, deferred, failed, asked, took)
+			if took := time.Since(started); took > time.Minute || applied != 1 || deferred == 0 || failed != int(asked.Load()) || failed+deferred != 20 {
+				t.Errorf("copy checked %s ago: %d applied, %d deferred and %d failed after %d lookups and %s", age, applied, deferred, failed, asked.Load(), took)
 			}
 		})
 	}
@@ -185,6 +186,7 @@ func TestCheckStartsBeforeTheOtherPlaysAreWritten(t *testing.T) {
 			srv, fake := host.start(t, dir)
 			srv.mappings.LoadSaved()
 			time.Sleep(2 * confirmed)
+			synctest.Wait()
 			host.body, host.requests, host.wait, fake.delay = mappingsAfter, 0, 5*time.Second, tc.delay
 			ctx, cancel := context.WithTimeout(context.Background(), siloCall)
 			defer cancel()
@@ -200,6 +202,7 @@ func TestCheckStartsBeforeTheOtherPlaysAreWritten(t *testing.T) {
 			}
 			host.mu.Unlock()
 			response := <-done
+			synctest.Wait()
 			if host.requests != 2 {
 				t.Errorf("%s: %d mapping requests in the call, want one check", tc.name, host.requests)
 			}
@@ -241,6 +244,7 @@ func TestFrequentRetriesRespectTheHostsBackoff(t *testing.T) {
 			host.state = state
 			var hours []int
 			for range 4 {
+				synctest.Wait()
 				host.requests = 0
 				for range 30 {
 					if got := answers(t, srv, moviePlay(newFilm))[0]; got != "retry" {
@@ -248,6 +252,7 @@ func TestFrequentRetriesRespectTheHostsBackoff(t *testing.T) {
 					}
 					time.Sleep(2 * time.Minute)
 				}
+				synctest.Wait()
 				hours = append(hours, host.requests)
 			}
 			// Both files count.
@@ -255,6 +260,7 @@ func TestFrequentRetriesRespectTheHostsBackoff(t *testing.T) {
 				t.Errorf("%s: %v mapping requests an hour", state, hours)
 			}
 			t.Logf("%s: %v mapping requests an hour", state, hours)
+			synctest.Wait()
 			host.state = ""
 			back := time.Now()
 			for answers(t, srv, moviePlay(newFilm))[0] != "applied" {
