@@ -58,6 +58,12 @@ func NewDataset(descriptors Descriptors) *Dataset {
 
 const maxAniBridgeSize = 64 << 20
 
+// MinRows is the fewest descriptors with a mapping a file must hold, so an
+// almost empty one is refused like a failed download instead of replacing good
+// data. It is under a third of what the files hold: 34,153 in AniBridge and
+// 15,936 in Anime-Lists in December 2026. Only tests change it.
+var MinRows = struct{ AniBridge, AnimeLists int }{10000, 5000}
+
 // parseAniBridge reads an AniBridge v3 file one descriptor at a time, so
 // neither the file nor the rows it drops are ever held in memory.
 func parseAniBridge(r io.Reader) (*Dataset, error) {
@@ -74,7 +80,13 @@ func parseAniBridge(r io.Reader) (*Dataset, error) {
 	if input.left < 0 {
 		return nil, fmt.Errorf("AniBridge mappings exceed %d bytes", maxAniBridgeSize)
 	}
-	return dataset, err
+	if err != nil {
+		return nil, err
+	}
+	if kept := len(dataset.textEnd); kept < MinRows.AniBridge {
+		return nil, fmt.Errorf("AniBridge maps only %d descriptors to AniList, fewer than %d", kept, MinRows.AniBridge)
+	}
+	return dataset, nil
 }
 
 // mappingsReader ends the input one byte past its limit and remembers why

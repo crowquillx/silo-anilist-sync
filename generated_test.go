@@ -6,6 +6,8 @@ import (
 	"runtime/debug"
 	"strconv"
 	"testing"
+
+	"github.com/crowquillx/silo-anilist-sync/mapping"
 )
 
 func TestMain(m *testing.M) {
@@ -14,6 +16,8 @@ func TestMain(m *testing.M) {
 	if os.Getenv("GOGC") == "" {
 		debug.SetGCPercent(400)
 	}
+	// They also use mapping files of a few rows.
+	mapping.MinRows.AniBridge, mapping.MinRows.AnimeLists = 0, 0
 	os.Exit(m.Run())
 }
 
