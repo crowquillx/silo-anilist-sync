@@ -31,7 +31,7 @@ const (
 	preparedGrace = 2 * time.Minute
 	// maxCachedLists bounds the accounts whose lists are kept at once.
 	maxCachedLists = 8
-	// pageTokenPrefix starts a page token that names its list snapshot.
+	// pageTokenPrefix starts a page token that names what it pages through.
 	pageTokenPrefix = "v2:"
 	// maxWarningTitles is how many unmapped titles one warning names at most.
 	maxWarningTitles = 10
@@ -52,7 +52,7 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 	if !watched && !ratings {
 		return &pluginv1.WatchSyncListRemoteStateResponse{CompleteSnapshot: true, NextCursor: req.GetCursor()}, nil
 	}
-	snapshotUnix, offset, err := remotePageToken(req.GetPageToken())
+	token, err := remotePageToken(req.GetPageToken())
 	if err != nil {
 		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: invalidRequestFault(err)}, nil
 	}
@@ -90,11 +90,12 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 	if err != nil {
 		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: s.callFault(ctx, auth, userID, err)}, nil
 	}
-	if snapshotUnix != 0 && snapshotUnix != snapshot.fetchedAt.Unix() {
-		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: &pluginv1.WatchSyncFault{
-			Code:        pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY,
-			SafeMessage: errSnapshotChanged.Error(),
-		}}, nil
+	changedFault := &pluginv1.WatchSyncFault{
+		Code:        pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY,
+		SafeMessage: errSnapshotChanged.Error(),
+	}
+	if token.snapshotUnix != 0 && token.snapshotUnix != snapshot.fetchedAt.Unix() {
+		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: changedFault}, nil
 	}
 
 	key := preparedKey{
@@ -103,18 +104,24 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 		snapshotAt: snapshot.fetchedAt,
 		ratings:    ratings,
 	}
-	incremental := false
-	if watched {
+	var shokoIndexAt int64
+	if shokoShows != nil {
+		shokoIndexAt = shokoShows.builtAt.UnixNano()
+	}
+	switch {
+	case token.pinned:
+		// The offset counts states of one expansion only, so a rescan asked
+		// for or an index read since the first page waits for the next import.
+		key.sinceUnix, key.shokoIndexAt = token.sinceUnix, token.shokoIndexAt
+	case watched:
 		fullSetting, _ := strconv.ParseBool(auth.GetProviderConfig().GetValues()["provider.import_full_scan"])
 		since := parseImportCursor(req.GetCursor())
-		incremental = !since.IsZero() && !s.status.fullScanDue(ctx, userID, fullSetting)
-		if incremental {
+		if !since.IsZero() && !s.status.fullScanDue(ctx, userID, fullSetting) {
 			key.sinceUnix = since.Unix()
 		}
-		if shokoShows != nil {
-			key.shokoIndexAt = shokoShows.builtAt
-		}
+		key.shokoIndexAt = shokoIndexAt
 	}
+	incremental := key.sinceUnix != 0
 	entries := snapshot.entries
 	if incremental {
 		entries = entriesChangedSince(entries, time.Unix(key.sinceUnix, 0))
@@ -129,7 +136,7 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 	}) {
 		mappings = s.mappings.Checked
 	}
-	prepared, err := s.importCache().prepare(ctx, key, func(dataset mapping.Catalog) *preparedImport {
+	build := func(dataset mapping.Catalog) *preparedImport {
 		unconfirmed := dataset.ReverseUnconfirmed()
 		if ratings {
 			states := ratingStates(snapshot.entries, dataset)
@@ -141,25 +148,32 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 			full: !incremental, entries: len(entries), states: states.len(), unmapped: unmapped, shokoSkipped: shokoSkipped,
 			again: unconfirmed != nil,
 		}}
-	}, mappings)
+	}
+	var prepared *preparedImport
+	if key.shokoIndexAt == shokoIndexAt {
+		prepared, err = s.importCache().prepare(ctx, key, build, mappings)
+	} else if prepared = s.importCache().expansion(key); prepared == nil {
+		// The index it was made with is gone, so it cannot be made again.
+		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: changedFault}, nil
+	}
 	if err != nil {
 		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: s.callFault(ctx, auth, userID, err)}, nil
 	}
 	total := prepared.states.len()
-	if offset > total {
+	if token.offset > total {
 		return &pluginv1.WatchSyncListRemoteStateResponse{
 			Fault: invalidRequestFault(errors.New("remote state page token is out of range")),
 		}, nil
 	}
-	end := min(total, offset+pageSize)
+	end := min(total, token.offset+pageSize)
 	response := &pluginv1.WatchSyncListRemoteStateResponse{
-		Items: prepared.states.page(offset, end),
+		Items: prepared.states.page(token.offset, end),
 		// A title missing from a complete snapshot of ratings lost its rating,
 		// so one that newer mappings may add must not look missing.
 		CompleteSnapshot: !incremental && !(ratings && prepared.unconfirmed != nil),
 	}
 	if end < total {
-		response.NextPageToken = formatPageToken(snapshot.fetchedAt, end)
+		response.NextPageToken = formatPageToken(key, end)
 		return response, nil
 	}
 	if ratings {
@@ -247,38 +261,52 @@ func formatImportCursor(fetchedAt time.Time) string {
 	return importCursorPrefix + strconv.FormatInt(fetchedAt.Unix(), 10)
 }
 
-// remotePageToken reads a page token. Current tokens name the list snapshot
-// they page through, "v2:<snapshot unix>:<offset>". Tokens from 0.7, which
-// have only "<page>:<offset>", return a zero snapshot.
-func remotePageToken(token string) (int64, int, error) {
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return 0, 0, nil
-	}
-	invalid := errors.New("remote state page token is invalid")
-	if rest, ok := strings.CutPrefix(token, pageTokenPrefix); ok {
-		snapshotText, offsetText, found := strings.Cut(rest, ":")
-		snapshot, snapshotErr := strconv.ParseInt(snapshotText, 10, 64)
-		offset, offsetErr := strconv.Atoi(offsetText)
-		if !found || snapshotErr != nil || offsetErr != nil || snapshot < 1 || offset < 0 {
-			return 0, 0, invalid
-		}
-		return snapshot, offset, nil
-	}
-	parts := strings.Split(token, ":")
-	if len(parts) != 2 {
-		return 0, 0, invalid
-	}
-	page, pageErr := strconv.Atoi(parts[0])
-	offset, offsetErr := strconv.Atoi(parts[1])
-	if pageErr != nil || offsetErr != nil || page < 1 || offset < 0 {
-		return 0, 0, invalid
-	}
-	return 0, offset, nil
+// pageToken is a position in an expansion of a list snapshot. pinned is set
+// when the token names the expansion; see preparedKey.
+type pageToken struct {
+	snapshotUnix int64
+	offset       int
+	pinned       bool
+	sinceUnix    int64
+	shokoIndexAt int64
 }
 
-func formatPageToken(snapshotAt time.Time, offset int) string {
-	return fmt.Sprintf("%s%d:%d", pageTokenPrefix, snapshotAt.Unix(), offset)
+// remotePageToken reads a page token,
+// "v2:<snapshot unix>:<offset>:<since unix>:<Shoko index unix nano>". Tokens
+// up to 0.12.0 lack the last two, and those from 0.7, which have only
+// "<page>:<offset>", return a zero snapshot.
+func remotePageToken(text string) (pageToken, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return pageToken{}, nil
+	}
+	invalid := errors.New("remote state page token is invalid")
+	rest, versioned := strings.CutPrefix(text, pageTokenPrefix)
+	parts := strings.Split(rest, ":")
+	pinned := versioned && len(parts) == 4
+	if len(parts) != 2 && !pinned {
+		return pageToken{}, invalid
+	}
+	var numbers [4]int64
+	for i, part := range parts {
+		number, err := strconv.ParseInt(part, 10, 64)
+		if err != nil || number < 0 {
+			return pageToken{}, invalid
+		}
+		numbers[i] = number
+	}
+	if numbers[0] < 1 {
+		return pageToken{}, invalid
+	}
+	token := pageToken{offset: int(numbers[1]), pinned: pinned, sinceUnix: numbers[2], shokoIndexAt: numbers[3]}
+	if versioned {
+		token.snapshotUnix = numbers[0]
+	}
+	return token, nil
+}
+
+func formatPageToken(key preparedKey, offset int) string {
+	return fmt.Sprintf("%s%d:%d:%d:%d", pageTokenPrefix, key.snapshotAt.Unix(), offset, key.sinceUnix, key.shokoIndexAt)
 }
 
 // watchedStates expands list progress into mapped episodes and movies. It
@@ -467,8 +495,9 @@ type preparedKey struct {
 	snapshotAt time.Time
 	sinceUnix  int64
 	ratings    bool
-	// shokoIndexAt is when the Shoko VFS index the states used was read.
-	shokoIndexAt time.Time
+	// shokoIndexAt is when the Shoko VFS index the states used was read, in
+	// Unix nanoseconds, or zero without one.
+	shokoIndexAt int64
 }
 
 type preparedImport struct {

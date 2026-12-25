@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -670,4 +671,50 @@ func TestVerifiedImportNamesShokoEpisodesByTheirOwnIDs(t *testing.T) {
 			t.Fatalf("items = %v", items)
 		}
 	})
+}
+
+func TestImportPagesOnWithTheShokoIndexItStartedWith(t *testing.T) {
+	auth := verifiedContext("http://silo.invalid")
+	index := func(age time.Duration, episodes ...int) *shokoIndex {
+		index := newShokoIndex()
+		index.builtAt = time.Now().Add(-age)
+		for _, number := range episodes {
+			id := strconv.Itoa(7100 + number)
+			index.addEpisode("23", "R", number, silostate.Episode{ContentID: "v" + id, TvdbID: id})
+		}
+		return index
+	}
+	entry := &shokoIndexEntry{index: index(time.Hour, 1, 2, 3)}
+	cache := newShokoIndexCache()
+	cache.dir = ""
+	cache.entries[siloConnectionKey(siloConfig(auth))] = entry
+	srv := &server{
+		mappings:     mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}}),
+		imports:      seededImports(7, []anilist.ListEntry{packedTestEntry(1, 30, "TV", 3, 100)}, time.Now()),
+		shokoIndexes: cache,
+	}
+	page := func(token string) *pluginv1.WatchSyncListRemoteStateResponse {
+		response, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{Context: auth, PageSize: 1, PageToken: token})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	first := page("")
+	entry.index = index(0, 2, 3)
+	second := page(first.GetNextPageToken())
+	third := page(second.GetNextPageToken())
+	for i, response := range []*pluginv1.WatchSyncListRemoteStateResponse{first, second, third} {
+		want := "anilist:1:anidb:23:r" + strconv.Itoa(i+1)
+		if len(response.GetItems()) != 1 || response.GetItems()[0].GetProviderItemKey() != want {
+			t.Fatalf("page %d = %v, want %s", i+1, response, want)
+		}
+	}
+	// Another import replaces the states made with the old index.
+	if replaced := page(""); len(replaced.GetItems()) != 1 || replaced.GetItems()[0].GetProviderItemKey() != "anilist:1:anidb:23:r2" {
+		t.Fatalf("new import = %v", replaced)
+	}
+	if stale := page(second.GetNextPageToken()); stale.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY {
+		t.Fatalf("page of the old import = %v", stale)
+	}
 }

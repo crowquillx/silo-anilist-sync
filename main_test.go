@@ -304,18 +304,21 @@ func TestEntriesChangedSinceKeepsInclusiveBoundary(t *testing.T) {
 }
 
 func TestRemotePageTokenRejectsMalformedValues(t *testing.T) {
-	if _, _, err := remotePageToken("1:2:3"); err == nil {
+	if _, err := remotePageToken("1:2:3"); err == nil {
 		t.Fatal("expected malformed token to fail")
 	}
 	// A 0.7 token from a traversal that spans the upgrade still pages on.
-	if snapshot, offset, err := remotePageToken("2:7"); err != nil || snapshot != 0 || offset != 7 {
-		t.Fatalf("remotePageToken() = %d, %d, %v", snapshot, offset, err)
+	for text, want := range map[string]pageToken{
+		"2:7":                    {offset: 7},
+		"v2:1762171200:25":       {snapshotUnix: 1762171200, offset: 25},
+		"v2:1762171200:25:500:9": {snapshotUnix: 1762171200, offset: 25, pinned: true, sinceUnix: 500, shokoIndexAt: 9},
+	} {
+		if token, err := remotePageToken(text); err != nil || token != want {
+			t.Fatalf("remotePageToken(%q) = %+v, %v", text, token, err)
+		}
 	}
-	if snapshot, offset, err := remotePageToken("v2:1762171200:25"); err != nil || snapshot != 1762171200 || offset != 25 {
-		t.Fatalf("remotePageToken() = %d, %d, %v", snapshot, offset, err)
-	}
-	for _, token := range []string{"v2:0:1", "v2:5", "v2:x:1", "v2:5:-1"} {
-		if _, _, err := remotePageToken(token); err == nil {
+	for _, token := range []string{"v2:0:1", "v2:5", "v2:x:1", "v2:5:-1", "v2:5:1:0", "v2:5:1:0:x"} {
+		if _, err := remotePageToken(token); err == nil {
 			t.Fatalf("expected %q to fail", token)
 		}
 	}
