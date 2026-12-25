@@ -41,7 +41,8 @@ const (
 
 var errSnapshotChanged = errors.New("AniList list changed during the import; the next sync starts it again")
 
-func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncListRemoteStateRequest) (*pluginv1.WatchSyncListRemoteStateResponse, error) {
+func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncListRemoteStateRequest) (answer *pluginv1.WatchSyncListRemoteStateResponse, _ error) {
+	defer func() { deferBriefly(answer.GetFault()) }()
 	watched, ratings := requestedKinds(req.GetStateKinds())
 	if watched && ratings {
 		return &pluginv1.WatchSyncListRemoteStateResponse{

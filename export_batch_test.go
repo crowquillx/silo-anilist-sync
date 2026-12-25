@@ -823,7 +823,7 @@ func TestBatchWaitsOutSilosRequestLimit(t *testing.T) {
 			}
 			wantStatuses(t, response, slices.Repeat([]pluginv1.WatchSyncApplyStatus{statusRetry}, 24)...)
 			for _, result := range response.GetResults() {
-				if fault := result.GetFault(); fault.GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_RATE_LIMITED || fault.GetRetryAfter().AsDuration() != deferredRetryAfter {
+				if fault := result.GetFault(); fault.GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_RATE_LIMITED || fault.GetRetryAfter().AsDuration() != siloRetryAfter {
 					t.Fatalf("result = %v", result)
 				}
 			}

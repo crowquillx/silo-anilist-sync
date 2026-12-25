@@ -366,6 +366,66 @@ func TestStopReachesAniListAfterOneFailedRequest(t *testing.T) {
 	})
 }
 
+// Silo leaves an account out while it is deferred, so a play that ends then is
+// lost. A rate limit must not defer it for as long as AniList's limit lasts,
+// and a play that Silo sends meanwhile must wait for that limit.
+func TestPlayThatEndsDuringARateLimitIsDelivered(t *testing.T) {
+	onSimulatedTime(t, func(t *testing.T) {
+		limitEnds, refused, progress := time.Now().Add(time.Minute), 0, 2
+		var fake fakeAniList
+		fake.serve(t, func(request graphQLRequest, w http.ResponseWriter) {
+			if left := time.Until(limitEnds); left > 0 {
+				refused++
+				w.Header().Set("Retry-After", fmt.Sprint(int(left.Seconds())))
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			if saved, ok := request.Variables["progress"].(float64); ok {
+				progress = int(saved)
+			}
+			writeJSON(w, mediaAnswer(map[string]any{"id": 1, "progress": progress, "status": "CURRENT"}, 12))
+		})
+		srv := retryServer(nil, &memoryStore{})
+		srv.anilistHTTP = nil // the shared client, with its pacing
+
+		var deferredUntil time.Time
+		silo := func(event *pluginv1.WatchSyncEvent) {
+			if time.Now().Before(deferredUntil) {
+				t.Fatalf("Silo does not send %s: the account is deferred for another %v", event.GetWatchHistoryId(), time.Until(deferredUntil))
+			}
+			fault := applyOne(t, srv, event).GetFault()
+			if fault.GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_RATE_LIMITED {
+				deferredUntil = time.Now().Add(fault.GetRetryAfter().AsDuration())
+			}
+		}
+		silo(completedStop("a", 3))
+		if deferredUntil.IsZero() {
+			t.Fatal("the limit was not reported")
+		}
+		time.Sleep(10 * time.Second)
+		silo(completedStop("b", 4))
+		afterRetries(2 * time.Minute)
+		if progress != 4 || refused != 1 {
+			t.Fatalf("progress = %d after %d refused requests", progress, refused)
+		}
+	})
+}
+
+func TestImportReportsARateLimitBriefly(t *testing.T) {
+	onSimulatedTime(t, func(t *testing.T) {
+		var fake fakeAniList
+		fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+		response, err := retryServer(nil, &memoryStore{}).ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{Context: authContext("7")})
+		fault := response.GetFault()
+		if err != nil || fault.GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_RATE_LIMITED || fault.GetRetryAfter().AsDuration() != siloRetryAfter {
+			t.Fatalf("fault = %v, err = %v", fault, err)
+		}
+	})
+}
+
 // Silo sends a play it was told had failed again as a watched mark. Applying
 // that after the plugin's own retry would undo what the user changed on
 // AniList since, also when the plugin was restarted in between.

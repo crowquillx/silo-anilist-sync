@@ -180,7 +180,7 @@ func TestEventsPastTheDeadlineAreDeferredAsRateLimited(t *testing.T) {
 		for _, result := range response.GetResults() {
 			if result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY ||
 				result.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_RATE_LIMITED ||
-				result.GetFault().GetRetryAfter().AsDuration() != deferredRetryAfter {
+				result.GetFault().GetRetryAfter().AsDuration() != siloRetryAfter {
 				t.Fatalf("result = %v", result)
 			}
 		}
