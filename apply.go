@@ -92,7 +92,7 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 	}
 	shoko := s.exportShokoLookup(auth, resolveUntil)
 	newBatch := func() *exportBatch {
-		return &exportBatch{client: client, locks: &s.entryLocks, userID: userID, onlyExisting: behavior.onlyExistingEntries}
+		return &exportBatch{client: client, locks: &s.entryLocks, pages: &s.pageHints, userID: userID, onlyExisting: behavior.onlyExistingEntries}
 	}
 	batch, late := newBatch(), newBatch()
 	planned := make([]*plannedExport, len(events))

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +14,7 @@ import (
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/crowquillx/silo-anilist-sync/anilist"
+	"github.com/crowquillx/silo-anilist-sync/internal/testhttp"
 	"github.com/crowquillx/silo-anilist-sync/mapping"
 	"github.com/crowquillx/silo-anilist-sync/silostate"
 )
@@ -116,7 +116,7 @@ func fakeAniListWrites(t *testing.T) (*[]map[string]any, func()) {
 	t.Helper()
 	var mu sync.Mutex
 	writes := []map[string]any{}
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Query     string         `json:"query"`
 			Variables map[string]any `json:"variables"`
@@ -168,123 +168,129 @@ func finishedEpisode(id, itemID string, season, episode int32) *pluginv1.WatchSy
 }
 
 func TestVerifiedExportMapsShokoEpisodesByAniDB(t *testing.T) {
-	versions := map[string]string{
-		"vfs-regular": `{"items":[{"file_name":"` + vfsLink + `"}]}`,
-		"vfs-special": `{"items":[{"file_name":"Show - S00E1002 [Shoko Group=5] [Shoko Series=8] [AniDB Anime=23] [Shoko Episode=80] [Shoko File=800].mkv"}]}`,
-		"vfs-credits": `{"items":[{"file_name":"Show - S00E1401 [Shoko Group=5] [Shoko Series=8] [AniDB Anime=23] [Shoko Episode=81] [Shoko File=801].mkv"}]}`,
-		"vfs-unknown": `{"items":[{"file_name":"Show - S03E05 [Shoko Group=5] [Shoko Series=9] [AniDB Anime=99] [Shoko Episode=90] [Shoko File=900].mkv"}]}`,
-		"ordinary":    `{"items":[{"file_name":"Show - S03E05.mkv"}]}`,
-	}
-	reads := map[string]int{}
-	var mu sync.Mutex
-	silo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer silo-secret" || r.Header.Get("X-Profile-Id") != "profile-a" {
-			t.Error("incorrect Silo credential or profile")
+	onSimulatedTime(t, func(t *testing.T) {
+		versions := map[string]string{
+			"vfs-regular": `{"items":[{"file_name":"` + vfsLink + `"}]}`,
+			"vfs-special": `{"items":[{"file_name":"Show - S00E1002 [Shoko Group=5] [Shoko Series=8] [AniDB Anime=23] [Shoko Episode=80] [Shoko File=800].mkv"}]}`,
+			"vfs-credits": `{"items":[{"file_name":"Show - S00E1401 [Shoko Group=5] [Shoko Series=8] [AniDB Anime=23] [Shoko Episode=81] [Shoko File=801].mkv"}]}`,
+			"vfs-unknown": `{"items":[{"file_name":"Show - S03E05 [Shoko Group=5] [Shoko Series=9] [AniDB Anime=99] [Shoko Episode=90] [Shoko File=900].mkv"}]}`,
+			"ordinary":    `{"items":[{"file_name":"Show - S03E05.mkv"}]}`,
 		}
-		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v2/catalog/items/"), "/versions")
-		mu.Lock()
-		reads[id]++
-		mu.Unlock()
-		switch body, ok := versions[id]; {
-		case ok:
-			_, _ = w.Write([]byte(body))
-		case id == "broken":
-			w.WriteHeader(http.StatusInternalServerError)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"error":"not_found"}`))
-		}
-	}))
-	defer silo.Close()
-	writes, done := fakeAniListWrites(t)
-	defer done()
+		reads := map[string]int{}
+		var mu sync.Mutex
+		silo := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer silo-secret" || r.Header.Get("X-Profile-Id") != "profile-a" {
+				t.Error("incorrect Silo credential or profile")
+			}
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v2/catalog/items/"), "/versions")
+			mu.Lock()
+			reads[id]++
+			mu.Unlock()
+			switch body, ok := versions[id]; {
+			case ok:
+				_, _ = w.Write([]byte(body))
+			case id == "broken":
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"not_found"}`))
+			}
+		}))
+		defer silo.Close()
+		writes, done := fakeAniListWrites(t)
+		defer done()
 
-	srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
-	events := []*pluginv1.WatchSyncEvent{
-		finishedEpisode("regular", "vfs-regular", 3, 5),
-		finishedEpisode("again", "vfs-regular", 3, 5),
-		finishedEpisode("special", "vfs-special", 0, 1002),
-		finishedEpisode("credits", "vfs-credits", 0, 1401),
-		finishedEpisode("unknown", "vfs-unknown", 3, 5),
-		finishedEpisode("ordinary", "ordinary", 3, 5),
-		finishedEpisode("missing", "gone", 3, 5),
-		finishedEpisode("broken", "broken", 3, 5),
-	}
-	resp, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{Context: verifiedContext(silo.URL), Events: events})
-	if err != nil || resp.GetFault() != nil || len(resp.GetResults()) != len(events) {
-		t.Fatalf("response=%v error=%v", resp, err)
-	}
-	status := map[string]*pluginv1.WatchSyncApplyResult{}
-	for _, result := range resp.GetResults() {
-		status[result.GetEventId()] = result
-	}
-	applied := pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED
-	rejectedStatus := pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED
-	for id, want := range map[string]pluginv1.WatchSyncApplyStatus{
-		"regular": applied, "again": applied, "special": applied, "ordinary": applied,
-		"credits": rejectedStatus, "unknown": rejectedStatus, "missing": rejectedStatus,
-		"broken": pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY,
-	} {
-		if status[id].GetStatus() != want {
-			t.Errorf("%s: %v want %v", id, status[id], want)
+		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
+		events := []*pluginv1.WatchSyncEvent{
+			finishedEpisode("regular", "vfs-regular", 3, 5),
+			finishedEpisode("again", "vfs-regular", 3, 5),
+			finishedEpisode("special", "vfs-special", 0, 1002),
+			finishedEpisode("credits", "vfs-credits", 0, 1401),
+			finishedEpisode("unknown", "vfs-unknown", 3, 5),
+			finishedEpisode("ordinary", "ordinary", 3, 5),
+			finishedEpisode("missing", "gone", 3, 5),
+			finishedEpisode("broken", "broken", 3, 5),
 		}
-	}
-	if !strings.Contains(status["unknown"].GetFault().GetSafeMessage(), "AniDB to AniList") {
-		t.Errorf("unknown: message %q", status["unknown"].GetFault().GetSafeMessage())
-	}
-	if !strings.Contains(status["credits"].GetFault().GetSafeMessage(), "no AniDB episode number") {
-		t.Errorf("credits: message %q", status["credits"].GetFault().GetSafeMessage())
-	}
-	// AniDB 23 episode 5 is AniList 30, its special 2 is AniList 31, and
-	// only the ordinary file uses TVDB 100 season 3, which is AniList 11.
-	// The unmapped VFS episode must not fall back to that TVDB mapping.
-	got := map[float64][]float64{}
-	for _, write := range *writes {
-		got[write["mediaId"].(float64)] = append(got[write["mediaId"].(float64)], write["progress"].(float64))
-	}
-	// The repeated episode needs no write of its own.
-	if len(got[30]) != 1 || got[30][0] != 5 || len(got[31]) != 1 || got[31][0] != 2 || len(got[11]) != 1 || len(got) != 3 {
-		t.Errorf("AniList writes = %v", got)
-	}
-	if reads["vfs-regular"] != 1 {
-		t.Errorf("a repeated item read its files %d times, want 1", reads["vfs-regular"])
-	}
+		resp, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{Context: verifiedContext(silo.URL), Events: events})
+		if err != nil || resp.GetFault() != nil || len(resp.GetResults()) != len(events) {
+			t.Fatalf("response=%v error=%v", resp, err)
+		}
+		status := map[string]*pluginv1.WatchSyncApplyResult{}
+		for _, result := range resp.GetResults() {
+			status[result.GetEventId()] = result
+		}
+		applied := pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED
+		rejectedStatus := pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED
+		for id, want := range map[string]pluginv1.WatchSyncApplyStatus{
+			"regular": applied, "again": applied, "special": applied, "ordinary": applied,
+			"credits": rejectedStatus, "unknown": rejectedStatus, "missing": rejectedStatus,
+			"broken": pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY,
+		} {
+			if status[id].GetStatus() != want {
+				t.Errorf("%s: %v want %v", id, status[id], want)
+			}
+		}
+		if !strings.Contains(status["unknown"].GetFault().GetSafeMessage(), "AniDB to AniList") {
+			t.Errorf("unknown: message %q", status["unknown"].GetFault().GetSafeMessage())
+		}
+		if !strings.Contains(status["credits"].GetFault().GetSafeMessage(), "no AniDB episode number") {
+			t.Errorf("credits: message %q", status["credits"].GetFault().GetSafeMessage())
+		}
+		// AniDB 23 episode 5 is AniList 30, its special 2 is AniList 31, and
+		// only the ordinary file uses TVDB 100 season 3, which is AniList 11.
+		// The unmapped VFS episode must not fall back to that TVDB mapping.
+		got := map[float64][]float64{}
+		for _, write := range *writes {
+			got[write["mediaId"].(float64)] = append(got[write["mediaId"].(float64)], write["progress"].(float64))
+		}
+		// The repeated episode needs no write of its own.
+		if len(got[30]) != 1 || got[30][0] != 5 || len(got[31]) != 1 || got[31][0] != 2 || len(got[11]) != 1 || len(got) != 3 {
+			t.Errorf("AniList writes = %v", got)
+		}
+		if reads["vfs-regular"] != 1 {
+			t.Errorf("a repeated item read its files %d times, want 1", reads["vfs-regular"])
+		}
+	})
 }
 
 // Silo can number a VFS show in another episode order than its links, so an
 // event's season and episode are not the VFS's. The link name places it.
 func TestVerifiedExportPlacesShokoEpisodesByTheirLinks(t *testing.T) {
-	silo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"items":[{"file_name":"` + strings.Replace(vfsLink, "S03E05", "S03E07", 1) + `"}]}`))
-	}))
-	defer silo.Close()
-	writes, done := fakeAniListWrites(t)
-	defer done()
-	srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
-	// Silo shows AniDB 23 episode 7 as S01E19 of a TVDB order.
-	resp, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{Context: verifiedContext(silo.URL), Events: []*pluginv1.WatchSyncEvent{finishedEpisode("e", "vfs-renumbered", 1, 19)}})
-	if err != nil || resp.GetResults()[0].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
-		t.Fatalf("response=%v error=%v", resp, err)
-	}
-	if len(*writes) != 1 || (*writes)[0]["mediaId"] != float64(30) || (*writes)[0]["progress"] != float64(7) {
-		t.Fatalf("AniList writes = %v", *writes)
-	}
+	onSimulatedTime(t, func(t *testing.T) {
+		silo := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"items":[{"file_name":"` + strings.Replace(vfsLink, "S03E05", "S03E07", 1) + `"}]}`))
+		}))
+		defer silo.Close()
+		writes, done := fakeAniListWrites(t)
+		defer done()
+		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
+		// Silo shows AniDB 23 episode 7 as S01E19 of a TVDB order.
+		resp, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{Context: verifiedContext(silo.URL), Events: []*pluginv1.WatchSyncEvent{finishedEpisode("e", "vfs-renumbered", 1, 19)}})
+		if err != nil || resp.GetResults()[0].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+			t.Fatalf("response=%v error=%v", resp, err)
+		}
+		if len(*writes) != 1 || (*writes)[0]["mediaId"] != float64(30) || (*writes)[0]["progress"] != float64(7) {
+			t.Fatalf("AniList writes = %v", *writes)
+		}
+	})
 }
 
 func TestStandardExportDoesNotReadSilo(t *testing.T) {
-	silo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("standard connection read Silo: %s", r.URL.Path)
-	}))
-	defer silo.Close()
-	writes, done := fakeAniListWrites(t)
-	defer done()
-	auth := verifiedContext(silo.URL)
-	auth.CapabilityId = "anilist"
-	srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
-	resp, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{Context: auth, Events: []*pluginv1.WatchSyncEvent{finishedEpisode("e", "vfs-regular", 3, 5)}})
-	if err != nil || resp.GetResults()[0].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED || len(*writes) != 1 || (*writes)[0]["mediaId"] != float64(11) {
-		t.Fatalf("response=%v error=%v writes=%v", resp, err, *writes)
-	}
+	onSimulatedTime(t, func(t *testing.T) {
+		silo := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("standard connection read Silo: %s", r.URL.Path)
+		}))
+		defer silo.Close()
+		writes, done := fakeAniListWrites(t)
+		defer done()
+		auth := verifiedContext(silo.URL)
+		auth.CapabilityId = "anilist"
+		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
+		resp, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{Context: auth, Events: []*pluginv1.WatchSyncEvent{finishedEpisode("e", "vfs-regular", 3, 5)}})
+		if err != nil || resp.GetResults()[0].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED || len(*writes) != 1 || (*writes)[0]["mediaId"] != float64(11) {
+			t.Fatalf("response=%v error=%v writes=%v", resp, err, *writes)
+		}
+	})
 }
 
 // fakeCatalog is a Silo catalog for index tests.
@@ -615,72 +621,76 @@ func TestShokoIndexCacheBacksOffAfterFailure(t *testing.T) {
 }
 
 func TestVerifiedImportFailsSafeWhenSiloCannotBeRead(t *testing.T) {
-	silo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte("private body"))
-	}))
-	defer silo.Close()
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Error("AniList was read before the Shoko shows were known")
-	}))
-	defer upstream.Close()
-	old := anilist.Endpoint
-	anilist.Endpoint = upstream.URL
-	t.Cleanup(func() { anilist.Endpoint = old })
-	srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
-	resp, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{Context: verifiedContext(silo.URL), PageSize: 10})
-	fault := resp.GetFault()
-	if err != nil || fault == nil || len(resp.GetItems()) != 0 || fault.GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY {
-		t.Fatalf("response=%v error=%v", resp, err)
-	}
-	if strings.Contains(fault.GetSafeMessage(), "private") || strings.Contains(fault.GetSafeMessage(), "silo-secret") {
-		t.Fatal("unsafe error")
-	}
+	onSimulatedTime(t, func(t *testing.T) {
+		silo := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("private body"))
+		}))
+		defer silo.Close()
+		upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("AniList was read before the Shoko shows were known")
+		}))
+		defer upstream.Close()
+		old := anilist.Endpoint
+		anilist.Endpoint = upstream.URL
+		t.Cleanup(func() { anilist.Endpoint = old })
+		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
+		resp, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{Context: verifiedContext(silo.URL), PageSize: 10})
+		fault := resp.GetFault()
+		if err != nil || fault == nil || len(resp.GetItems()) != 0 || fault.GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY {
+			t.Fatalf("response=%v error=%v", resp, err)
+		}
+		if strings.Contains(fault.GetSafeMessage(), "private") || strings.Contains(fault.GetSafeMessage(), "silo-secret") {
+			t.Fatal("unsafe error")
+		}
+	})
 }
 
 func TestVerifiedImportNamesShokoEpisodesByTheirOwnIDs(t *testing.T) {
-	silo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v2/catalog":
-			_, _ = w.Write([]byte(`{"items":[{"content_id":"vfs","type":"series","tvdb_id":"100"}]}`))
-		case "/api/v2/catalog/series/vfs/seasons":
-			_, _ = w.Write([]byte(`{"items":[{"season_number":1},{"season_number":2}]}`))
-		case "/api/v2/catalog/series/vfs/seasons/1/episodes":
-			_, _ = w.Write([]byte(`{"items":[{"content_id":"v-1-1","season_number":1,"episode_number":1,"tvdb_id":"7001"}]}`))
-		case "/api/v2/catalog/series/vfs/seasons/2/episodes":
-			_, _ = w.Write([]byte(`{"items":[{"content_id":"v-2-1","season_number":2,"episode_number":1,"tvdb_id":"7101"}]}`))
-		case "/api/v2/catalog/items/v-1-1/versions":
-			_, _ = w.Write([]byte(`{"items":[{"file_name":"` + link("22", "S01E01") + `"}]}`))
-		case "/api/v2/catalog/items/v-2-1/versions":
-			_, _ = w.Write([]byte(`{"items":[{"file_name":"` + link("23", "S02E01") + `"}]}`))
-		default:
-			t.Errorf("unexpected Silo request %s", r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer silo.Close()
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
-			"lists": []map[string]any{{"entries": []map[string]any{{
-				"id": 1, "mediaId": 30, "status": "CURRENT", "progress": 1, "updatedAt": 1756500000,
-				"media": map[string]any{"id": 30, "format": "TV", "episodes": 12, "title": map[string]any{"romaji": "Alpha"}},
-			}}}},
-		}}})
-	}))
-	defer upstream.Close()
-	old := anilist.Endpoint
-	anilist.Endpoint = upstream.URL
-	t.Cleanup(func() { anilist.Endpoint = old })
+	onSimulatedTime(t, func(t *testing.T) {
+		silo := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v2/catalog":
+				_, _ = w.Write([]byte(`{"items":[{"content_id":"vfs","type":"series","tvdb_id":"100"}]}`))
+			case "/api/v2/catalog/series/vfs/seasons":
+				_, _ = w.Write([]byte(`{"items":[{"season_number":1},{"season_number":2}]}`))
+			case "/api/v2/catalog/series/vfs/seasons/1/episodes":
+				_, _ = w.Write([]byte(`{"items":[{"content_id":"v-1-1","season_number":1,"episode_number":1,"tvdb_id":"7001"}]}`))
+			case "/api/v2/catalog/series/vfs/seasons/2/episodes":
+				_, _ = w.Write([]byte(`{"items":[{"content_id":"v-2-1","season_number":2,"episode_number":1,"tvdb_id":"7101"}]}`))
+			case "/api/v2/catalog/items/v-1-1/versions":
+				_, _ = w.Write([]byte(`{"items":[{"file_name":"` + link("22", "S01E01") + `"}]}`))
+			case "/api/v2/catalog/items/v-2-1/versions":
+				_, _ = w.Write([]byte(`{"items":[{"file_name":"` + link("23", "S02E01") + `"}]}`))
+			default:
+				t.Errorf("unexpected Silo request %s", r.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer silo.Close()
+		upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
+				"lists": []map[string]any{{"entries": []map[string]any{{
+					"id": 1, "mediaId": 30, "status": "CURRENT", "progress": 1, "updatedAt": 1756500000,
+					"media": map[string]any{"id": 30, "format": "TV", "episodes": 12, "title": map[string]any{"romaji": "Alpha"}},
+				}}}},
+			}}})
+		}))
+		defer upstream.Close()
+		old := anilist.Endpoint
+		anilist.Endpoint = upstream.URL
+		t.Cleanup(func() { anilist.Endpoint = old })
 
-	srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
-	resp, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{Context: verifiedContext(silo.URL), PageSize: 10})
-	if err != nil || resp.GetFault() != nil {
-		t.Fatalf("response=%v error=%v", resp, err)
-	}
-	// AniList 30 is AniDB 23 episode 1, Shoko's season 2. TVDB 100 season 3
-	// is not consulted, and the state names only that episode's own ID.
-	items := resp.GetItems()
-	if len(items) != 1 || items[0].GetProviderItemKey() != "anilist:1:anidb:23:r1" || items[0].GetMedia().GetExternalIds()["tvdb"] != "7101" || len(items[0].GetMedia().GetSeriesExternalIds()) != 0 {
-		t.Fatalf("items = %v", items)
-	}
+		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
+		resp, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{Context: verifiedContext(silo.URL), PageSize: 10})
+		if err != nil || resp.GetFault() != nil {
+			t.Fatalf("response=%v error=%v", resp, err)
+		}
+		// AniList 30 is AniDB 23 episode 1, Shoko's season 2. TVDB 100 season 3
+		// is not consulted, and the state names only that episode's own ID.
+		items := resp.GetItems()
+		if len(items) != 1 || items[0].GetProviderItemKey() != "anilist:1:anidb:23:r1" || items[0].GetMedia().GetExternalIds()["tvdb"] != "7101" || len(items[0].GetMedia().GetSeriesExternalIds()) != 0 {
+			t.Fatalf("items = %v", items)
+		}
+	})
 }

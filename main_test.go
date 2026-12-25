@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,64 +15,69 @@ import (
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	publicmanifest "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
 	"github.com/crowquillx/silo-anilist-sync/anilist"
+	"github.com/crowquillx/silo-anilist-sync/internal/testhttp"
 	"github.com/crowquillx/silo-anilist-sync/mapping"
 )
 
 func TestExchangeAPIKeyConnectsAndSetsExpiry(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Viewer": map[string]any{
-			"id": 7, "name": "tester",
-			"avatar":  map[string]any{"large": "http://x/y.png"},
-			"siteUrl": "https://anilist.co/user/tester",
-		}}})
-	}))
-	defer upstream.Close()
-	old := anilist.Endpoint
-	anilist.Endpoint = upstream.URL
-	t.Cleanup(func() { anilist.Endpoint = old })
+	onSimulatedTime(t, func(t *testing.T) {
+		upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Viewer": map[string]any{
+				"id": 7, "name": "tester",
+				"avatar":  map[string]any{"large": "http://x/y.png"},
+				"siteUrl": "https://anilist.co/user/tester",
+			}}})
+		}))
+		defer upstream.Close()
+		old := anilist.Endpoint
+		anilist.Endpoint = upstream.URL
+		t.Cleanup(func() { anilist.Endpoint = old })
 
-	resp, err := (&server{}).ExchangeAPIKey(context.Background(), &pluginv1.WatchSyncExchangeAPIKeyRequest{
-		ApiKey: "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE3MDAwMDAwMDAsInN1YiI6IjEyMyJ9.e30",
+		resp, err := (&server{}).ExchangeAPIKey(context.Background(), &pluginv1.WatchSyncExchangeAPIKeyRequest{
+			ApiKey: "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE3MDAwMDAwMDAsInN1YiI6IjEyMyJ9.e30",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.GetFault() != nil {
+			t.Fatalf("fault = %#v", resp.GetFault())
+		}
+		credentials := resp.GetCredentials()
+		if credentials.GetAccessToken() == "" || credentials.GetTokenType() != "Bearer" {
+			t.Fatalf("credentials = %#v", credentials)
+		}
+		if resp.GetAccount().GetUsername() != "tester" {
+			t.Fatalf("account = %#v", resp.GetAccount())
+		}
+		if got := credentials.GetExpiresAt().AsTime(); !got.Equal(time.Date(2023, 11, 14, 22, 13, 20, 0, time.UTC)) {
+			t.Fatalf("expires_at = %v, want 2023-11-14T22:13:20Z", got)
+		}
+		if credentials.GetSecretAttributes()["user_id"] != "7" {
+			t.Fatalf("secret attributes = %#v", credentials.GetSecretAttributes())
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.GetFault() != nil {
-		t.Fatalf("fault = %#v", resp.GetFault())
-	}
-	credentials := resp.GetCredentials()
-	if credentials.GetAccessToken() == "" || credentials.GetTokenType() != "Bearer" {
-		t.Fatalf("credentials = %#v", credentials)
-	}
-	if resp.GetAccount().GetUsername() != "tester" {
-		t.Fatalf("account = %#v", resp.GetAccount())
-	}
-	if got := credentials.GetExpiresAt().AsTime(); !got.Equal(time.Date(2023, 11, 14, 22, 13, 20, 0, time.UTC)) {
-		t.Fatalf("expires_at = %v, want 2023-11-14T22:13:20Z", got)
-	}
-	if credentials.GetSecretAttributes()["user_id"] != "7" {
-		t.Fatalf("secret attributes = %#v", credentials.GetSecretAttributes())
-	}
 }
 
 func TestExchangeAPIKeyRejectsInvalidCredential(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-	}))
-	defer upstream.Close()
-	old := anilist.Endpoint
-	anilist.Endpoint = upstream.URL
-	t.Cleanup(func() { anilist.Endpoint = old })
+	onSimulatedTime(t, func(t *testing.T) {
+		upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer upstream.Close()
+		old := anilist.Endpoint
+		anilist.Endpoint = upstream.URL
+		t.Cleanup(func() { anilist.Endpoint = old })
 
-	resp, err := (&server{}).ExchangeAPIKey(context.Background(), &pluginv1.WatchSyncExchangeAPIKeyRequest{
-		ApiKey: "garbage.token.value",
+		resp, err := (&server{}).ExchangeAPIKey(context.Background(), &pluginv1.WatchSyncExchangeAPIKeyRequest{
+			ApiKey: "garbage.token.value",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL {
+			t.Fatalf("fault = %#v", resp.GetFault())
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL {
-		t.Fatalf("fault = %#v", resp.GetFault())
-	}
 }
 
 func TestResolveTargetsRequiresProviderConvergence(t *testing.T) {
@@ -340,7 +344,7 @@ func TestRemotePageTokenRejectsMalformedValues(t *testing.T) {
 
 func TestOnlyExistingEntriesSkipsMissingTarget(t *testing.T) {
 	queries, mutations := 0, 0
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		queries++
 		var request struct {
 			Query string `json:"query"`
@@ -384,7 +388,7 @@ func TestOnlyExistingEntriesSkipsMissingTarget(t *testing.T) {
 
 func TestOnlyExistingEntriesAppliesMixedTargets(t *testing.T) {
 	queries, mutations := 0, 0
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			Query     string         `json:"query"`
 			Variables map[string]any `json:"variables"`
@@ -438,7 +442,7 @@ func TestOnlyExistingEntriesAppliesMixedTargets(t *testing.T) {
 
 func TestManualWatchedMarksRequireExplicitToggle(t *testing.T) {
 	calls := 0
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls++
 		if calls == 1 {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Media": map[string]any{
@@ -481,7 +485,7 @@ func TestManualWatchedMarksRequireExplicitToggle(t *testing.T) {
 
 func TestPlaybackStopFollowsSiloCompletedFlag(t *testing.T) {
 	calls := 0
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls++
 		if calls == 1 {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Media": map[string]any{
@@ -671,147 +675,151 @@ func (stubMappingTransport) RoundTrip(req *http.Request) (*http.Response, error)
 }
 
 func TestListRemoteStateWalksPaginationWithSingleUpstreamImport(t *testing.T) {
-	anilistCalls := 0
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		anilistCalls++
-		var body struct {
-			Variables map[string]any `json:"variables"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Fatal(err)
-		}
-		if body.Variables["userId"] != float64(7) {
-			t.Fatalf("variables = %#v", body.Variables)
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
-			"lists": []map[string]any{{"entries": []map[string]any{
-				{
-					"id": 1, "mediaId": 10, "status": "CURRENT", "progress": 1,
-					"media": map[string]any{
-						"id": 10, "format": "TV", "episodes": 12,
-						"title":     map[string]any{"romaji": "Alpha"},
-						"startDate": map[string]any{"year": 2020},
+	onSimulatedTime(t, func(t *testing.T) {
+		anilistCalls := 0
+		upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			anilistCalls++
+			var body struct {
+				Variables map[string]any `json:"variables"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Variables["userId"] != float64(7) {
+				t.Fatalf("variables = %#v", body.Variables)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
+				"lists": []map[string]any{{"entries": []map[string]any{
+					{
+						"id": 1, "mediaId": 10, "status": "CURRENT", "progress": 1,
+						"media": map[string]any{
+							"id": 10, "format": "TV", "episodes": 12,
+							"title":     map[string]any{"romaji": "Alpha"},
+							"startDate": map[string]any{"year": 2020},
+						},
 					},
-				},
-				{
-					"id": 2, "mediaId": 11, "status": "CURRENT", "progress": 1,
-					"media": map[string]any{
-						"id": 11, "format": "TV", "episodes": 12,
-						"title":     map[string]any{"romaji": "Beta"},
-						"startDate": map[string]any{"year": 2021},
+					{
+						"id": 2, "mediaId": 11, "status": "CURRENT", "progress": 1,
+						"media": map[string]any{
+							"id": 11, "format": "TV", "episodes": 12,
+							"title":     map[string]any{"romaji": "Beta"},
+							"startDate": map[string]any{"year": 2021},
+						},
 					},
-				},
-			}}},
-		}}})
-	}))
-	defer upstream.Close()
-	old := anilist.Endpoint
-	anilist.Endpoint = upstream.URL
-	t.Cleanup(func() { anilist.Endpoint = old })
+				}}},
+			}}})
+		}))
+		defer upstream.Close()
+		old := anilist.Endpoint
+		anilist.Endpoint = upstream.URL
+		t.Cleanup(func() { anilist.Endpoint = old })
 
-	srv := &server{mappings: mapping.NewClient(&http.Client{Transport: stubMappingTransport{}})}
-	request := func(pageToken string) *pluginv1.WatchSyncListRemoteStateRequest {
-		return &pluginv1.WatchSyncListRemoteStateRequest{
-			PageToken: pageToken,
-			PageSize:  1,
+		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: stubMappingTransport{}})}
+		request := func(pageToken string) *pluginv1.WatchSyncListRemoteStateRequest {
+			return &pluginv1.WatchSyncListRemoteStateRequest{
+				PageToken: pageToken,
+				PageSize:  1,
+				Context: &pluginv1.WatchSyncAuthenticatedContext{
+					Credentials: &pluginv1.WatchSyncCredentials{
+						AccessToken:      "token",
+						SecretAttributes: map[string]string{"user_id": "7"},
+					},
+				},
+			}
+		}
+
+		total := 0
+		pageToken := ""
+		for pages := 0; ; pages++ {
+			response, err := srv.ListRemoteState(context.Background(), request(pageToken))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if response.GetFault() != nil {
+				t.Fatalf("fault = %#v", response.GetFault())
+			}
+			total += len(response.GetItems())
+			if pages >= 10 {
+				t.Fatal("pagination walk did not terminate")
+			}
+			if response.GetNextPageToken() == "" {
+				if !response.GetCompleteSnapshot() {
+					t.Fatal("full traversal must be a complete snapshot")
+				}
+				if parseImportCursor(response.GetNextCursor()).IsZero() {
+					t.Fatalf("next_cursor = %q, want a parseable inc cursor", response.GetNextCursor())
+				}
+				break
+			}
+			pageToken = response.GetNextPageToken()
+		}
+		if total != 2 {
+			t.Fatalf("total items = %d, want 2", total)
+		}
+		if anilistCalls != 1 {
+			t.Fatalf("AniList upstream calls = %d, want 1 cached import across pages", anilistCalls)
+		}
+	})
+}
+
+func TestListRemoteStateIncrementalCursorSkipsUnchangedEntries(t *testing.T) {
+	onSimulatedTime(t, func(t *testing.T) {
+		upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
+				"lists": []map[string]any{{"entries": []map[string]any{
+					{
+						"id": 1, "mediaId": 10, "status": "CURRENT", "progress": 1, "updatedAt": 100,
+						"media": map[string]any{
+							"id": 10, "format": "TV", "episodes": 12,
+							"title":     map[string]any{"romaji": "Alpha"},
+							"startDate": map[string]any{"year": 2020},
+						},
+					},
+					{
+						"id": 2, "mediaId": 11, "status": "CURRENT", "progress": 1, "updatedAt": 900,
+						"media": map[string]any{
+							"id": 11, "format": "TV", "episodes": 12,
+							"title":     map[string]any{"romaji": "Beta"},
+							"startDate": map[string]any{"year": 2021},
+						},
+					},
+				}}},
+			}}})
+		}))
+		defer upstream.Close()
+		old := anilist.Endpoint
+		anilist.Endpoint = upstream.URL
+		t.Cleanup(func() { anilist.Endpoint = old })
+
+		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: stubMappingTransport{}})}
+		response, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
+			Cursor:   "inc:500",
+			PageSize: 25,
 			Context: &pluginv1.WatchSyncAuthenticatedContext{
 				Credentials: &pluginv1.WatchSyncCredentials{
 					AccessToken:      "token",
 					SecretAttributes: map[string]string{"user_id": "7"},
 				},
 			},
-		}
-	}
-
-	total := 0
-	pageToken := ""
-	for pages := 0; ; pages++ {
-		response, err := srv.ListRemoteState(context.Background(), request(pageToken))
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if response.GetFault() != nil {
 			t.Fatalf("fault = %#v", response.GetFault())
 		}
-		total += len(response.GetItems())
-		if pages >= 10 {
-			t.Fatal("pagination walk did not terminate")
+		if response.GetCompleteSnapshot() {
+			t.Fatal("incremental traversal must not claim a complete snapshot")
 		}
-		if response.GetNextPageToken() == "" {
-			if !response.GetCompleteSnapshot() {
-				t.Fatal("full traversal must be a complete snapshot")
-			}
-			if parseImportCursor(response.GetNextCursor()).IsZero() {
-				t.Fatalf("next_cursor = %q, want a parseable inc cursor", response.GetNextCursor())
-			}
-			break
+		items := response.GetItems()
+		if len(items) != 1 || items[0].GetProviderItemKey() != "anilist:2:s1:e1" {
+			t.Fatalf("items = %#v", items)
 		}
-		pageToken = response.GetNextPageToken()
-	}
-	if total != 2 {
-		t.Fatalf("total items = %d, want 2", total)
-	}
-	if anilistCalls != 1 {
-		t.Fatalf("AniList upstream calls = %d, want 1 cached import across pages", anilistCalls)
-	}
-}
-
-func TestListRemoteStateIncrementalCursorSkipsUnchangedEntries(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
-			"lists": []map[string]any{{"entries": []map[string]any{
-				{
-					"id": 1, "mediaId": 10, "status": "CURRENT", "progress": 1, "updatedAt": 100,
-					"media": map[string]any{
-						"id": 10, "format": "TV", "episodes": 12,
-						"title":     map[string]any{"romaji": "Alpha"},
-						"startDate": map[string]any{"year": 2020},
-					},
-				},
-				{
-					"id": 2, "mediaId": 11, "status": "CURRENT", "progress": 1, "updatedAt": 900,
-					"media": map[string]any{
-						"id": 11, "format": "TV", "episodes": 12,
-						"title":     map[string]any{"romaji": "Beta"},
-						"startDate": map[string]any{"year": 2021},
-					},
-				},
-			}}},
-		}}})
-	}))
-	defer upstream.Close()
-	old := anilist.Endpoint
-	anilist.Endpoint = upstream.URL
-	t.Cleanup(func() { anilist.Endpoint = old })
-
-	srv := &server{mappings: mapping.NewClient(&http.Client{Transport: stubMappingTransport{}})}
-	response, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
-		Cursor:   "inc:500",
-		PageSize: 25,
-		Context: &pluginv1.WatchSyncAuthenticatedContext{
-			Credentials: &pluginv1.WatchSyncCredentials{
-				AccessToken:      "token",
-				SecretAttributes: map[string]string{"user_id": "7"},
-			},
-		},
+		next := parseImportCursor(response.GetNextCursor())
+		if next.IsZero() || next.Unix() < 900 {
+			t.Fatalf("next_cursor = %q", response.GetNextCursor())
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if response.GetFault() != nil {
-		t.Fatalf("fault = %#v", response.GetFault())
-	}
-	if response.GetCompleteSnapshot() {
-		t.Fatal("incremental traversal must not claim a complete snapshot")
-	}
-	items := response.GetItems()
-	if len(items) != 1 || items[0].GetProviderItemKey() != "anilist:2:s1:e1" {
-		t.Fatalf("items = %#v", items)
-	}
-	next := parseImportCursor(response.GetNextCursor())
-	if next.IsZero() || next.Unix() < 900 {
-		t.Fatalf("next_cursor = %q", response.GetNextCursor())
-	}
 }
 
 func TestListRemoteStateContinuationAvoidsRepeatedExpansion(t *testing.T) {
@@ -937,38 +945,40 @@ func TestListRemoteStatePreparedCacheTracksCursorAndFullScanMode(t *testing.T) {
 }
 
 func TestListRemoteStateCachesEmptyImport(t *testing.T) {
-	upstreamCalls := 0
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		upstreamCalls++
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
-			"lists": []any{},
-		}}})
-	}))
-	defer upstream.Close()
-	oldEndpoint := anilist.Endpoint
-	anilist.Endpoint = upstream.URL
-	t.Cleanup(func() { anilist.Endpoint = oldEndpoint })
+	onSimulatedTime(t, func(t *testing.T) {
+		upstreamCalls := 0
+		upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstreamCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
+				"lists": []any{},
+			}}})
+		}))
+		defer upstream.Close()
+		oldEndpoint := anilist.Endpoint
+		anilist.Endpoint = upstream.URL
+		t.Cleanup(func() { anilist.Endpoint = oldEndpoint })
 
-	srv := &server{mappings: mapping.NewClient(&http.Client{Transport: stubMappingTransport{}})}
-	request := &pluginv1.WatchSyncListRemoteStateRequest{
-		PageSize: 25,
-		Context: &pluginv1.WatchSyncAuthenticatedContext{Credentials: &pluginv1.WatchSyncCredentials{
-			AccessToken:      "token",
-			SecretAttributes: map[string]string{"user_id": "7"},
-		}},
-	}
-	for attempt := 0; attempt < 2; attempt++ {
-		response, err := srv.ListRemoteState(context.Background(), request)
-		if err != nil || response.GetFault() != nil {
-			t.Fatalf("empty import attempt %d: %v, fault = %#v", attempt+1, err, response.GetFault())
+		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: stubMappingTransport{}})}
+		request := &pluginv1.WatchSyncListRemoteStateRequest{
+			PageSize: 25,
+			Context: &pluginv1.WatchSyncAuthenticatedContext{Credentials: &pluginv1.WatchSyncCredentials{
+				AccessToken:      "token",
+				SecretAttributes: map[string]string{"user_id": "7"},
+			}},
 		}
-		if len(response.GetItems()) != 0 || response.GetNextCursor() == "" {
-			t.Fatalf("empty import attempt %d response = %#v", attempt+1, response)
+		for attempt := 0; attempt < 2; attempt++ {
+			response, err := srv.ListRemoteState(context.Background(), request)
+			if err != nil || response.GetFault() != nil {
+				t.Fatalf("empty import attempt %d: %v, fault = %#v", attempt+1, err, response.GetFault())
+			}
+			if len(response.GetItems()) != 0 || response.GetNextCursor() == "" {
+				t.Fatalf("empty import attempt %d response = %#v", attempt+1, response)
+			}
 		}
-	}
-	if upstreamCalls != 1 {
-		t.Fatalf("empty import upstream calls = %d, want one cached request", upstreamCalls)
-	}
+		if upstreamCalls != 1 {
+			t.Fatalf("empty import upstream calls = %d, want one cached request", upstreamCalls)
+		}
+	})
 }
 
 func TestListRemoteStateConcurrentPagesSharePreparedSnapshot(t *testing.T) {
