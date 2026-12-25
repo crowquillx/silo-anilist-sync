@@ -98,6 +98,7 @@ func TestAnimapCheckStartsWithoutConfigure(t *testing.T) {
 				}
 			}
 			time.Sleep(2 * time.Hour)
+			synctest.Wait() // lets the race detector see that the checks are over
 			want := []time.Duration{animapConfigureWait, animapConfigureWait + time.Hour, animapConfigureWait + 2*time.Hour}
 			if !slices.Equal(asked, want) {
 				t.Errorf("configured late = %v: animap checked after %v, want %v", configureLate, asked, want)

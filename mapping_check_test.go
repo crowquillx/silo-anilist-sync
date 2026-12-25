@@ -64,10 +64,14 @@ func (h *mappingHost) RoundTrip(req *http.Request) (*http.Response, error) {
 	if state == "silent" {
 		wait = time.Hour
 	}
-	select {
-	case <-time.After(wait):
-	case <-req.Context().Done():
-		return nil, req.Context().Err()
+	// No timer for an answer without delay: under the race detector Go's runtime
+	// can crash when two requests in simulated time find an expired timer at once.
+	if wait > 0 {
+		select {
+		case <-time.After(wait):
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
 	}
 	response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Etag": {strconv.Itoa(len(body))}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}
 	switch {
