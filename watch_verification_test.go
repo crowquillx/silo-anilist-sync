@@ -158,6 +158,7 @@ func TestVerificationFailuresDoNotAcknowledgeZeroStops(t *testing.T) {
 	for _, status := range []int{401, 403, 429, 500} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			silo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Retry-After", "61") // longer than the call waits
 				w.WriteHeader(status)
 				_, _ = w.Write([]byte("private credential body"))
 			}))
@@ -181,6 +182,10 @@ func TestVerificationFailuresDoNotAcknowledgeZeroStops(t *testing.T) {
 			}
 			result := response.Results[0]
 			if result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY {
+				t.Fatalf("result=%v", result)
+			}
+			// Without a time, Silo waits an hour.
+			if status == http.StatusTooManyRequests && result.GetFault().GetRetryAfter().AsDuration() != deferredRetryAfter {
 				t.Fatalf("result=%v", result)
 			}
 			if strings.Contains(result.GetFault().GetSafeMessage(), "private") || strings.Contains(result.GetFault().GetSafeMessage(), "silo-secret") {

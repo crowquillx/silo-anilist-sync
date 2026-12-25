@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
@@ -59,6 +60,8 @@ type batchAniList struct {
 	// commit the request still takes effect, as when a connection drops
 	// before the answer arrives.
 	fail func(n int, request graphQLRequest) (status int, message string, commit bool)
+	// page answers with other rows than the right one for an anime of a page.
+	page func(id int, row map[string]any) []any
 }
 
 func (f *batchAniList) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -137,8 +140,14 @@ func (f *batchAniList) answer(request graphQLRequest) (int, any) {
 	if ids, ok := request.Variables["ids"].([]any); ok {
 		found := []any{}
 		for _, id := range ids {
-			if _, ok := f.episodes[int(id.(float64))]; ok {
-				found = append(found, media(int(id.(float64))))
+			id := int(id.(float64))
+			if _, ok := f.episodes[id]; !ok {
+				continue
+			}
+			if f.page != nil {
+				found = append(found, f.page(id, media(id))...)
+			} else {
+				found = append(found, media(id))
 			}
 		}
 		return http.StatusOK, map[string]any{"data": map[string]any{"Page": map[string]any{"media": found}}}
@@ -234,30 +243,87 @@ func TestSeasonTakesOneReadAndOneWrite(t *testing.T) {
 	}
 }
 
-func TestReadsCoverTwelveAnimeAndConfirmOmittedOnes(t *testing.T) {
+// batchOf24 is 24 shows, already on the list or new, with episode 1 of each
+// played.
+func batchOf24(listed bool) (*batchAniList, []*pluginv1.WatchSyncEvent) {
 	fake := &batchAniList{episodes: map[int]int{}, list: map[int]*listedAnime{}}
 	var events []*pluginv1.WatchSyncEvent
-	want := slices.Repeat([]pluginv1.WatchSyncApplyStatus{statusApplied}, 24)
 	for show := 1; show <= 24; show++ {
-		if show != 5 {
-			fake.episodes[show] = 12
+		fake.episodes[show] = 12
+		if listed {
+			fake.list[show] = &listedAnime{id: 500 + show, status: "PLANNING"}
 		}
 		events = append(events, showEvent(fmt.Sprint(show), show, 1))
 	}
+	return fake, events
+}
+
+func TestReadsCoverTwelveAnimeAndConfirmUnlistedOnes(t *testing.T) {
+	fake, events := batchOf24(true)
+	delete(fake.episodes, 5) // AniList does not have it
+	delete(fake.list, 5)
+	delete(fake.list, 20) // new
+	want := slices.Repeat([]pluginv1.WatchSyncApplyStatus{statusApplied}, 24)
 	want[4] = statusRejected
 	response := applyBatch(t, newBatchServer(fake), context.Background(), events...)
 	wantStatuses(t, response, want...)
 	if message := response.GetResults()[4].GetFault().GetSafeMessage(); message != "AniList rejected the request (HTTP 404; AniList GraphQL: Not Found.)" {
 		t.Fatalf("missing anime = %q", message)
 	}
-	var pages []int
+	var pages, alone []int
 	for _, request := range fake.requests {
 		if ids, ok := request.Variables["ids"].([]any); ok {
 			pages = append(pages, len(ids))
+		} else if !strings.Contains(request.Query, "SaveMediaListEntry") {
+			alone = append(alone, int(request.Variables["id"].(float64)))
 		}
 	}
-	if reads, writes := fake.count(); !slices.Equal(pages, []int{12, 12}) || reads != 3 || writes != 23 {
-		t.Fatalf("pages = %v, reads = %d, writes = %d", pages, reads, writes)
+	if _, writes := fake.count(); !slices.Equal(pages, []int{12, 12}) || !slices.Equal(alone, []int{5, 20}) || writes != 23 {
+		t.Fatalf("pages = %v, read alone = %v, writes = %d", pages, alone, writes)
+	}
+}
+
+// wrongPages are ways a page can show an entry other than it is.
+var wrongPages = map[string]func(row map[string]any) []any{
+	"no entry": func(row map[string]any) []any { row["mediaListEntry"] = nil; return []any{row} },
+	"no row":   func(map[string]any) []any { return nil },
+	"row twice": func(row map[string]any) []any {
+		return []any{row, map[string]any{"id": row["id"], "episodes": row["episodes"], "mediaListEntry": nil}}
+	},
+	"other row": func(map[string]any) []any {
+		return []any{map[string]any{"id": 99, "episodes": 1, "mediaListEntry": nil}}
+	},
+	"no id":    withoutField("id"),
+	"progress": withoutField("progress"),
+	"status":   withoutField("status"),
+	"repeat":   withoutField("repeat"),
+	"score":    withoutField("score"),
+}
+
+func withoutField(name string) func(row map[string]any) []any {
+	return func(row map[string]any) []any {
+		if entry, ok := row["mediaListEntry"].(map[string]any); ok {
+			entry[name] = nil
+		}
+		return []any{row}
+	}
+}
+
+// A listed anime that a page shows wrongly must not be written as a new one.
+func TestWrongPageNeverLowersAnEntry(t *testing.T) {
+	for name, wrong := range wrongPages {
+		fake := &batchAniList{episodes: map[int]int{1: 24, 2: 24, 50: 1}, list: map[int]*listedAnime{
+			1:  {id: 501, status: "COMPLETED", progress: 24, repeat: 2, score: 90},
+			2:  {id: 502, status: "REPEATING", progress: 7, repeat: 1, score: 80},
+			50: {id: 550, status: "COMPLETED", progress: 1, score: 70},
+		}, page: func(_ int, row map[string]any) []any { return wrong(row) }}
+		response := applyBatch(t, newBatchServer(fake), context.Background(),
+			showEvent("completed", 1, 3), showEvent("rewatched", 2, 5), showEvent("rewatched on", 2, 8),
+			movieRatingEvent("same rating", "50", pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SET_RATING, 7))
+		wantStatuses(t, response, statusApplied, statusApplied, statusApplied, statusNoChange)
+		if got := fake.state(); got != "1:COMPLETED/24/repeat 2/score 90 2:REPEATING/8/repeat 1/score 80 50:COMPLETED/1/repeat 0/score 70 " {
+			t.Errorf("%s: list = %s", name, got)
+		}
 	}
 }
 
@@ -346,7 +412,7 @@ func (c batchCase) send(t *testing.T, srv *server, fake *batchAniList, size int)
 				continue
 			}
 			for i, result := range response.GetResults() {
-				results[result.GetEventId()] = fmt.Sprint(result.GetStatus(), result.GetFault().GetCode(), result.GetFault().GetSafeMessage())
+				results[result.GetEventId()] = describeResult(result)
 				if result.GetStatus() == statusRetry {
 					again = append(again, events[i])
 				}
@@ -360,18 +426,33 @@ func (c batchCase) send(t *testing.T, srv *server, fake *batchAniList, size int)
 	return nil
 }
 
-func TestBatchMatchesEventsSentOneByOne(t *testing.T) {
+// A batch must end like the sequential exports it replaced, on whatever pages.
+func TestBatchMatchesSequentialExports(t *testing.T) {
 	r, srv := rand.New(rand.NewSource(1)), newBatchServer(nil)
-	for range 1500 {
+	names := slices.Sorted(maps.Keys(wrongPages))
+	for i := range 3000 {
 		c := randomBatchCase(r)
-		single, batch := c.aniList(), c.aniList()
-		want, got := c.send(t, srv, single, 1), c.send(t, srv, batch, len(c.events))
-		if fmt.Sprint(got) != fmt.Sprint(want) || batch.state() != single.state() {
-			t.Fatalf("list %v, episodes %v, only existing %v, events %v\none by one: %s %v\nbatch: %s %v",
-				c.list, c.episodes, c.onlyExisting, c.events, single.state(), want, batch.state(), got)
+		sequential, single, batch := c.aniList(), c.aniList(), c.aniList()
+		if i%2 == 1 {
+			batch.page = func(_ int, row map[string]any) []any {
+				if r.Intn(2) == 0 {
+					return []any{row}
+				}
+				return wrongPages[names[r.Intn(len(names))]](row)
+			}
 		}
-		if len(batch.requests) > len(single.requests)+1 {
-			t.Fatalf("batch took %d requests, one by one %d", len(batch.requests), len(single.requests))
+		want := c.sequential(t, srv, sequential)
+		if got := c.send(t, srv, single, 1); !maps.Equal(got, want) || single.state() != sequential.state() || len(single.requests) > len(sequential.requests) {
+			t.Fatalf("list %v, episodes %v, only existing %v, events %v\nsequential: %s %v\none by one: %s %v",
+				c.list, c.episodes, c.onlyExisting, c.events, sequential.state(), want, single.state(), got)
+		}
+		if got := c.send(t, srv, batch, len(c.events)); !maps.Equal(got, want) || batch.state() != sequential.state() {
+			t.Fatalf("list %v, episodes %v, only existing %v, events %v\nsequential: %s %v\nbatch: %s %v",
+				c.list, c.episodes, c.onlyExisting, c.events, sequential.state(), want, batch.state(), got)
+		}
+		// The page is the only read an export alone does not make.
+		if len(batch.requests) > len(sequential.requests)+1 {
+			t.Fatalf("batch took %d requests, sequential exports %d", len(batch.requests), len(sequential.requests))
 		}
 	}
 }
@@ -511,14 +592,95 @@ func TestVerifiedZeroStopsJoinTheBatch(t *testing.T) {
 }
 
 func TestBatchDefersWhatTheDeadlineCuts(t *testing.T) {
+	// 22 requests start before 107 s. A new anime takes a read of its own.
+	for listed, want := range map[bool]int{true: 20, false: 10} {
+		testDeadline(t, listed, want)
+	}
+}
+
+// hiddenNames is a Silo at its default limit of 20 requests a second that
+// shows file names to the primary profile only, so an episode's file takes
+// two reads. With blocked it refuses everything for a minute.
+type hiddenNames struct {
+	mu                sync.Mutex
+	tokens            float64
+	last              time.Time
+	requests, refused int
+	blocked           bool
+}
+
+func (h *hiddenNames) RoundTrip(r *http.Request) (*http.Response, error) {
+	time.Sleep(2 * time.Millisecond)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.requests++
+	h.tokens = min(20, h.tokens+time.Since(h.last).Seconds()*20)
+	h.last = time.Now()
+	if h.tokens < 1 || h.blocked {
+		h.refused++
+		response := siloResponse(http.StatusTooManyRequests, "")
+		response.Header.Set("Retry-After", map[bool]string{false: "1", true: "60"}[h.blocked])
+		return response, nil
+	}
+	h.tokens--
+	switch {
+	case r.URL.Path == "/api/v2/profiles":
+		return siloResponse(http.StatusOK, `{"items":[{"id":"main","is_primary":true},{"id":"profile-a"}]}`), nil
+	case !strings.HasSuffix(r.URL.Path, "/versions"):
+		id := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		return siloResponse(http.StatusOK, `{"content_id":"`+id+`","user_state":{"played":true}}`), nil
+	case r.Header.Get("X-Profile-Id") != "main":
+		return siloResponse(http.StatusOK, `{"items":[{}]}`), nil
+	}
+	return siloResponse(http.StatusOK, `{"items":[{"file_name":"Show.mkv"}]}`), nil
+}
+
+func TestBatchWaitsOutSilosRequestLimit(t *testing.T) {
+	for _, tc := range []struct{ zeroStops, blocked bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		synctest.Test(t, func(t *testing.T) {
+			silo := &hiddenNames{blocked: tc.blocked}
+			old := http.DefaultTransport
+			http.DefaultTransport = silo
+			defer func() { http.DefaultTransport = old }()
+			fake, events := batchOf24(true)
+			for _, event := range events {
+				event.Media.MediaItemId = "item-" + event.GetEventId()
+				if tc.zeroStops {
+					event.Operation, event.DurationSeconds = pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP, 1450
+				}
+			}
+			srv := newBatchServer(fake)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			response, err := srv.ApplyEvents(ctx, &pluginv1.WatchSyncApplyEventsRequest{Context: verifiedContext("http://silo"), Events: events})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.blocked {
+				wantStatuses(t, response, slices.Repeat([]pluginv1.WatchSyncApplyStatus{statusApplied}, 24)...)
+				if silo.refused == 0 {
+					t.Fatal("the batch never reached the limit")
+				}
+				return
+			}
+			wantStatuses(t, response, slices.Repeat([]pluginv1.WatchSyncApplyStatus{statusRetry}, 24)...)
+			for _, result := range response.GetResults() {
+				if fault := result.GetFault(); fault.GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_RATE_LIMITED || fault.GetRetryAfter().AsDuration() != deferredRetryAfter {
+					t.Fatalf("result = %v", result)
+				}
+			}
+			if len(fake.requests) != 0 {
+				t.Fatalf("AniList requests = %v", fake.requests)
+			}
+		})
+	}
+}
+
+func testDeadline(t *testing.T, listed bool, want int) {
 	synctest.Test(t, func(t *testing.T) {
 		// A request takes as long as one with AniList's pacing before it.
-		fake := &batchAniList{delay: 5 * time.Second, episodes: map[int]int{}, list: map[int]*listedAnime{}}
-		var events []*pluginv1.WatchSyncEvent
-		for show := 1; show <= 24; show++ {
-			fake.episodes[show] = 12
-			events = append(events, showEvent(fmt.Sprint(show), show, 1))
-		}
+		fake, events := batchOf24(listed)
+		fake.delay = 5 * time.Second
 		srv := newBatchServer(fake)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
@@ -528,7 +690,7 @@ func TestBatchDefersWhatTheDeadlineCuts(t *testing.T) {
 		}
 		applied := 0
 		for i, result := range response.GetResults() {
-			if written := fake.list[i+1] != nil; written != (result.GetStatus() == statusApplied) {
+			if written := fake.list[i+1] != nil && fake.list[i+1].progress == 1; written != (result.GetStatus() == statusApplied) {
 				t.Fatalf("event %d: written = %v, result = %v", i+1, written, result)
 			}
 			if result.GetStatus() == statusApplied {
@@ -537,9 +699,8 @@ func TestBatchDefersWhatTheDeadlineCuts(t *testing.T) {
 				t.Fatalf("event %d = %v", i+1, result)
 			}
 		}
-		// 22 requests start before 107 s: 2 reads and 20 writes.
-		if applied != 20 {
-			t.Fatalf("applied %d events", applied)
+		if applied != want {
+			t.Fatalf("listed %v: applied %d events", listed, applied)
 		}
 		if state, _ := srv.status.snapshot(context.Background()); len(state.Problems) != 0 {
 			t.Fatalf("deferred events are not problems: %v", state.Problems)
@@ -585,31 +746,30 @@ func TestHangingMappingServiceDoesNotStarveTheBatch(t *testing.T) {
 // A play that finishes while a batch holds an older copy of its anime must
 // keep its progress, and must not wait near Silo's 120 s deadline.
 func TestLivePlayDuringABatchKeepsItsProgress(t *testing.T) {
-	var slowest time.Duration
-	for arrival := time.Duration(0); arrival < 70*time.Second; arrival += 500 * time.Millisecond {
-		synctest.Test(t, func(t *testing.T) {
-			fake := &batchAniList{delay: 2500 * time.Millisecond, episodes: map[int]int{}, list: map[int]*listedAnime{}}
-			var events []*pluginv1.WatchSyncEvent
-			for show := 1; show <= 24; show++ {
-				fake.episodes[show] = 12
-				events = append(events, showEvent(fmt.Sprint(show), show, 1))
-			}
-			srv := newBatchServer(fake)
-			var running sync.WaitGroup
-			running.Go(func() { applyBatch(t, srv, context.Background(), events...) })
-			time.Sleep(arrival)
-			start := time.Now()
-			wantStatuses(t, applyBatch(t, srv, context.Background(), showEvent("live", 10, 5)), statusApplied)
-			slowest = max(slowest, time.Since(start))
-			running.Wait()
-			if fake.list[10].progress != 5 {
-				t.Fatalf("play at %v: progress lowered to %d", arrival, fake.list[10].progress)
-			}
-		})
-	}
-	// Thirteen requests of the batch, then its own two.
-	if slowest > 15*2500*time.Millisecond {
-		t.Fatalf("a play waited %v", slowest)
+	for _, listed := range []bool{true, false} {
+		var slowest time.Duration
+		for arrival := time.Duration(0); arrival < 130*time.Second; arrival += 500 * time.Millisecond {
+			synctest.Test(t, func(t *testing.T) {
+				fake, events := batchOf24(listed)
+				fake.delay = 2500 * time.Millisecond
+				srv := newBatchServer(fake)
+				var running sync.WaitGroup
+				running.Go(func() { applyBatch(t, srv, context.Background(), events...) })
+				time.Sleep(arrival)
+				start := time.Now()
+				wantStatuses(t, applyBatch(t, srv, context.Background(), showEvent("live", 10, 5)), statusApplied)
+				slowest = max(slowest, time.Since(start))
+				running.Wait()
+				if fake.list[10].progress != 5 {
+					t.Fatalf("play at %v: progress lowered to %d", arrival, fake.list[10].progress)
+				}
+			})
+		}
+		// Thirteen requests of the batch, then its own two. A new anime is
+		// locked only while it is read and written.
+		if slowest > 15*2500*time.Millisecond {
+			t.Fatalf("listed %v: a play waited %v", listed, slowest)
+		}
 	}
 }
 
