@@ -87,6 +87,7 @@ func (s *server) ExchangeAPIKey(ctx context.Context, req *pluginv1.WatchSyncExch
 		response, err = credentialResponse(ctx, token, "Bearer", anilist.TokenExpiresAt(token))
 	}
 	if err == nil && response.GetFault() == nil {
+		s.retries.useCredentials(req.GetCapabilityId(), response.GetCredentials())
 		s.recordAccount(ctx, req.GetCapabilityId(), response.GetAccount(), token)
 	}
 	return response, err
@@ -101,6 +102,7 @@ func (s *server) RefreshCredentials(context.Context, *pluginv1.WatchSyncRefreshC
 
 func (s *server) GetAccount(ctx context.Context, req *pluginv1.WatchSyncGetAccountRequest) (*pluginv1.WatchSyncGetAccountResponse, error) {
 	auth := req.GetContext()
+	s.retries.useCredentials(auth.GetCapabilityId(), auth.GetCredentials())
 	token := auth.GetCredentials().GetAccessToken()
 	account, ok := s.connected.take(token, time.Now())
 	var err error
@@ -118,6 +120,9 @@ func (s *server) GetAccount(ctx context.Context, req *pluginv1.WatchSyncGetAccou
 // onAuthorized receives each account that connects with a device code.
 func (s *server) onAuthorized(ctx context.Context, account anilist.Account, token string) {
 	s.connected.put(token, account, time.Now())
+	s.retries.useCredentials("anilist", &pluginv1.WatchSyncCredentials{
+		AccessToken: token, TokenType: "Bearer", SecretAttributes: map[string]string{"user_id": strconv.Itoa(account.ID)},
+	})
 	s.status.recordAccount(ctx, "anilist", account, token)
 }
 

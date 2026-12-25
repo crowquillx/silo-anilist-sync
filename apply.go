@@ -35,6 +35,7 @@ const (
 )
 
 func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEventsRequest) (*pluginv1.WatchSyncApplyEventsResponse, error) {
+	s.retries.useCredentials(req.GetContext().GetCapabilityId(), req.GetContext().GetCredentials())
 	response, err := s.applyEvents(ctx, req, false)
 	if err == nil {
 		s.retries.keepFailed(ctx, req, response)
@@ -44,7 +45,8 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 
 // applyEvents applies Silo's events. retry is set when the plugin tries a
 // finished play again itself; failing once more is then not reported on the
-// status page, which already shows the play.
+// status page, which already shows the play, and a rejected token is left to
+// playRetries to report.
 func (s *server) applyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEventsRequest, retry bool) (*pluginv1.WatchSyncApplyEventsResponse, error) {
 	events := req.GetEvents()
 	if len(events) == 0 {
@@ -57,11 +59,14 @@ func (s *server) applyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 	results := make([]*pluginv1.WatchSyncApplyResult, len(events))
 	// Finished plays are noted as pending before any request is made for
 	// them, and forgotten once their outcome is final. See pending.go.
-	pendingKeys, behaviors := s.notePendingCompletions(ctx, userID, events, behavior)
+	pendingKeys, behaviors := s.notePendingCompletions(ctx, userID, events, behavior, results)
 	needsMapping := false
 	var verifiedKeys []string
 	resolveUntil := time.Now().Add(resolveTime)
 	for i, event := range events {
+		if results[i] != nil {
+			continue
+		}
 		var err error
 		if isZeroStop(auth, event) {
 			if time.Now().After(resolveUntil) {
@@ -133,7 +138,9 @@ func (s *server) applyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 			// A rejected credential fails every event. Report it for the
 			// whole batch so Silo keeps the events and asks for a reconnect,
 			// instead of recording each one as failed.
-			s.status.recordCall(ctx, userID, auth.GetCapabilityId(), auth.GetCredentials().GetAccessToken(), true, fault.GetSafeMessage())
+			if !retry {
+				s.status.recordCall(ctx, userID, auth.GetCapabilityId(), auth.GetCredentials().GetAccessToken(), true, fault.GetSafeMessage())
+			}
 			s.status.recordExports(ctx, userID, outcomes)
 			return &pluginv1.WatchSyncApplyEventsResponse{Fault: fault}, nil
 		}
@@ -153,7 +160,11 @@ func (s *server) applyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 			settled = append(settled, key)
 		}
 	}
-	s.pending.remove(ctx, settled)
+	if retry {
+		s.pending.settle(ctx, settled)
+	} else {
+		s.pending.remove(ctx, settled)
+	}
 	s.status.recordExports(ctx, userID, outcomes)
 	if needsMapping {
 		s.status.recordCall(ctx, userID, auth.GetCapabilityId(), auth.GetCredentials().GetAccessToken(), false, failure)
@@ -165,13 +176,21 @@ func (s *server) applyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 // returns, per event, the pending play it concerns (empty for none) and the
 // behavior to apply. A watched mark for a pending play is the retry of a
 // finished play whose first delivery did not complete, so it is applied even
-// when manual marks are not synced.
-func (s *server) notePendingCompletions(ctx context.Context, userID int, events []*pluginv1.WatchSyncEvent, behavior watchBehavior) ([]string, []watchBehavior) {
+// when manual marks are not synced. A play that the plugin's own retry already
+// delivered gets its result here. Silo gives every play and every manual mark
+// its own watch history ID, so a rewatch or a new mark is not mistaken for it.
+func (s *server) notePendingCompletions(ctx context.Context, userID int, events []*pluginv1.WatchSyncEvent, behavior watchBehavior, results []*pluginv1.WatchSyncApplyResult) ([]string, []watchBehavior) {
 	keys := make([]string, len(events))
 	behaviors := make([]watchBehavior, len(events))
 	var finished []string
 	for i, event := range events {
 		behaviors[i] = behavior
+		if s.alreadyRetried(ctx, userID, event) {
+			results[i] = &pluginv1.WatchSyncApplyResult{
+				EventId: event.GetEventId(), Status: pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE,
+			}
+			continue
+		}
 		switch event.GetOperation() {
 		case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP:
 			if appliesWatchedState(event, behavior) {
@@ -188,6 +207,17 @@ func (s *server) notePendingCompletions(ctx context.Context, userID int, events 
 	}
 	s.pending.add(ctx, finished)
 	return keys, behaviors
+}
+
+// alreadyRetried reports whether an event is a play that the plugin has
+// delivered itself since Silo was told it failed.
+func (s *server) alreadyRetried(ctx context.Context, userID int, event *pluginv1.WatchSyncEvent) bool {
+	switch event.GetOperation() {
+	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP,
+		pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED:
+		return s.pending.isSettled(ctx, pendingKey(userID, event))
+	}
+	return false
 }
 
 // deadlineTooClose reports whether the given AniList requests might not finish

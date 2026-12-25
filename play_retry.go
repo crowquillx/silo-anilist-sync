@@ -7,19 +7,22 @@ import (
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // Silo sends a finished play that failed again only with its hourly sync. The
-// plugin therefore also tries it again itself, soon after the failure, and
-// Silo's own retry then finds nothing left to do. Silo is still told that the
-// play failed, so the play is not lost when this process stops first.
+// plugin therefore also tries it again itself, soon after the failure. Silo is
+// still told that the play failed, so the play is not lost when this process
+// stops first, and pendingCompletions remembers that Silo's later retry is
+// already done.
 const (
 	playRetryFirst = 10 * time.Second
 	playRetryMax   = 2 * time.Minute
 	// playRetryFor covers the time until Silo's next sync. When the play
 	// fails there too, Silo still wants it sent and the time starts again. A
 	// play Silo no longer sends, for example because its connection was
-	// removed, is dropped.
+	// removed or it was marked unwatched, is dropped; Silo does not tell the
+	// plugin about either.
 	playRetryFor = time.Hour
 	// playRetryCall is how long one try may take, as long as Silo gives a call.
 	playRetryCall = 2 * time.Minute
@@ -44,10 +47,12 @@ type playRetries struct {
 	// notBefore is when AniList accepts requests again after a rate limit.
 	notBefore time.Time
 
-	// apply sends one play again, and pending holds the plays still to send.
-	apply   func(context.Context, *pluginv1.WatchSyncApplyEventsRequest) *pluginv1.WatchSyncApplyEventsResponse
-	pending *pendingCompletions
-	store   func() instanceStore
+	// apply sends one play again, rejected reports refused credentials, and
+	// pending holds the plays still to send.
+	apply    func(context.Context, *pluginv1.WatchSyncApplyEventsRequest) *pluginv1.WatchSyncApplyEventsResponse
+	rejected func(context.Context, *pluginv1.WatchSyncAuthenticatedContext, *pluginv1.WatchSyncFault)
+	pending  *pendingCompletions
+	store    func() instanceStore
 	// first is the wait before the first retry.
 	first time.Duration
 }
@@ -57,6 +62,10 @@ func newPlayRetries(s *server) *playRetries {
 		apply: func(ctx context.Context, req *pluginv1.WatchSyncApplyEventsRequest) *pluginv1.WatchSyncApplyEventsResponse {
 			response, _ := s.applyEvents(ctx, req, true)
 			return response
+		},
+		rejected: func(ctx context.Context, auth *pluginv1.WatchSyncAuthenticatedContext, fault *pluginv1.WatchSyncFault) {
+			credentials := auth.GetCredentials()
+			s.status.recordCall(ctx, credentialUserID(credentials), auth.GetCapabilityId(), credentials.GetAccessToken(), true, fault.GetSafeMessage())
 		}}
 }
 
@@ -104,6 +113,30 @@ func (r *playRetries) keepFailed(ctx context.Context, req *pluginv1.WatchSyncApp
 	}
 }
 
+// useCredentials gives the plays waiting on a connection the credentials it
+// has now, because reconnecting can make the older ones useless.
+func (r *playRetries) useCredentials(capability string, credentials *pluginv1.WatchSyncCredentials) {
+	userID := credentialUserID(credentials)
+	if r == nil || userID == 0 {
+		return
+	}
+	profile := credentials.GetSecretAttributes()["silo.profile_id"]
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, play := range r.queue {
+		had := play.auth.GetCredentials()
+		if play.auth.GetCapabilityId() != capability || credentialUserID(had) != userID ||
+			had.GetSecretAttributes()["silo.profile_id"] != profile || proto.Equal(had, credentials) {
+			continue
+		}
+		// A copy, because a try may be reading the play.
+		updated := *play
+		updated.auth = proto.CloneOf(play.auth)
+		updated.auth.Credentials = proto.CloneOf(credentials)
+		r.queue[i] = &updated
+	}
+}
+
 func (r *playRetries) addLocked(play *retryPlay) {
 	for i, queued := range r.queue {
 		if queued.key == play.key {
@@ -135,9 +168,10 @@ func (r *playRetries) run() {
 	backoff := r.first
 	wait := backoff
 	for {
-		r.mu.Lock()
-		wait = max(wait, time.Until(r.notBefore))
-		r.mu.Unlock()
+		var ok bool
+		if wait, ok = r.waitFor(wait); !ok {
+			return
+		}
 		time.Sleep(wait)
 		applied := false
 		for {
@@ -160,6 +194,21 @@ func (r *playRetries) run() {
 	}
 }
 
+// waitFor extends the wait before a round to the end of a rate limit. When no
+// play is kept that long the retries have ended, so that a limit of many hours
+// does not keep the plugin and the credentials around.
+func (r *playRetries) waitFor(wait time.Duration) (time.Duration, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	wait = max(wait, time.Until(r.notBefore))
+	due := time.Now().Add(wait)
+	if slices.ContainsFunc(r.queue, func(play *retryPlay) bool { return due.Before(play.until) }) {
+		return wait, true
+	}
+	r.queue, r.running = nil, false
+	return 0, false
+}
+
 // next returns the first play still to be sent, dropping those before it that
 // are not. Without one it returns nil and the retries have ended.
 func (r *playRetries) next(ctx context.Context) *retryPlay {
@@ -178,6 +227,8 @@ func (r *playRetries) next(ctx context.Context) *retryPlay {
 
 // try sends a play once more. It reports false when the play has to wait
 // longer, and moves it behind the others so that it cannot hold them up.
+// Rejected credentials end every play waiting with them: Silo sends those once
+// the account is connected again.
 func (r *playRetries) try(ctx context.Context, play *retryPlay) bool {
 	ctx, cancel := context.WithTimeout(ctx, playRetryCall)
 	defer cancel()
@@ -186,13 +237,28 @@ func (r *playRetries) try(ctx context.Context, play *retryPlay) bool {
 	})
 	fault := eventFault(response, 0)
 	again := retryableFault(fault)
+	rejected := fault.GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// Silo may have sent the play again meanwhile, which replaced it.
 	at := slices.IndexFunc(r.queue, func(queued *retryPlay) bool { return queued.key == play.key })
 	if at >= 0 {
+		used := play.auth.GetCredentials()
 		play = r.queue[at]
+		if rejected && !proto.Equal(used, play.auth.GetCredentials()) {
+			// The connection has new credentials since, so this says nothing
+			// about it. The play is tried with those next.
+			return true
+		}
 		r.queue = slices.Delete(r.queue, at, at+1)
+	}
+	if rejected {
+		r.queue = slices.DeleteFunc(r.queue, func(queued *retryPlay) bool {
+			return proto.Equal(play.auth.GetCredentials(), queued.auth.GetCredentials())
+		})
+		// Reported before useCredentials can bring new ones, so that a
+		// reconnect is not followed by the old token's rejection.
+		r.rejected(ctx, play.auth, fault)
 	}
 	if again {
 		r.queue = append(r.queue, play)

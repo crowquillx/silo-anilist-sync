@@ -21,7 +21,10 @@ const (
 	pendingStateKey = "pending-completions.v1"
 	// maxPendingEntries keeps the encoded set well under Silo's 256 KiB limit
 	// for one instance state value.
-	maxPendingEntries   = 2000
+	maxPendingEntries = 2000
+	// maxSettledEntries bounds the plays the plugin delivered by itself. Both
+	// sets together stay under that limit as well.
+	maxSettledEntries   = 1000
 	pendingMaxAge       = 30 * 24 * time.Hour
 	pendingLoadInterval = 30 * time.Second
 	pendingStateTimeout = 5 * time.Second
@@ -31,6 +34,9 @@ type persistedPending struct {
 	// Entries maps "<AniList user ID>:<watch history ID>" to the Unix time
 	// the finished play was first seen.
 	Entries map[string]int64 `json:"entries"`
+	// Settled maps the same keys to when the plugin's own retry ended the
+	// play. Plugin versions without retries ignore it.
+	Settled map[string]int64 `json:"settled,omitempty"`
 }
 
 // pendingCompletions is the set of finished plays not yet applied. It is kept
@@ -39,6 +45,12 @@ type persistedPending struct {
 type pendingCompletions struct {
 	mu      sync.Mutex
 	entries map[string]int64
+	// settled holds the plays that ended with the plugin's own retry. Silo was
+	// told they failed, so it sends each once more, and applying that again
+	// could undo what the user changed on AniList since. They are kept as long
+	// as pending plays because Silo has no time limit for sending them: its
+	// syncs stop while the server is off or the account is deferred.
+	settled map[string]int64
 	// removed holds keys dropped before the saved set was read, so reading it
 	// does not bring them back.
 	removed    map[string]bool
@@ -108,38 +120,56 @@ func (p *pendingCompletions) lockLoaded(ctx context.Context) {
 			}
 			p.entries[key] = at
 		}
+		for key, at := range saved.Settled {
+			if _, ok := p.settled[key]; !ok {
+				p.setSettledLocked(key, at)
+			}
+		}
 	}
 	p.removed = nil
 	p.pruneLocked()
 }
 
-// pruneLocked drops entries older than pendingMaxAge, then the oldest beyond
-// maxPendingEntries.
+func (p *pendingCompletions) setSettledLocked(key string, at int64) {
+	if p.settled == nil {
+		p.settled = make(map[string]int64)
+	}
+	p.settled[key] = at
+}
+
+// pruneLocked drops what is older than pendingMaxAge, then the oldest beyond
+// each set's limit.
 func (p *pendingCompletions) pruneLocked() {
 	cutoff := p.clock().Add(-pendingMaxAge).Unix()
-	for key, at := range p.entries {
+	pending := pruneOldest(p.entries, cutoff, maxPendingEntries)
+	settled := pruneOldest(p.settled, cutoff, maxSettledEntries)
+	p.dirty = p.dirty || pending || settled
+}
+
+// pruneOldest reports whether it dropped anything.
+func pruneOldest(entries map[string]int64, cutoff int64, limit int) bool {
+	before := len(entries)
+	for key, at := range entries {
 		if at < cutoff {
-			delete(p.entries, key)
-			p.dirty = true
+			delete(entries, key)
 		}
 	}
-	if len(p.entries) <= maxPendingEntries {
-		return
-	}
-	keys := make([]string, 0, len(p.entries))
-	for key := range p.entries {
-		keys = append(keys, key)
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		if p.entries[keys[i]] != p.entries[keys[j]] {
-			return p.entries[keys[i]] > p.entries[keys[j]]
+	if len(entries) > limit {
+		keys := make([]string, 0, len(entries))
+		for key := range entries {
+			keys = append(keys, key)
 		}
-		return keys[i] < keys[j]
-	})
-	for _, key := range keys[maxPendingEntries:] {
-		delete(p.entries, key)
+		sort.Slice(keys, func(i, j int) bool {
+			if entries[keys[i]] != entries[keys[j]] {
+				return entries[keys[i]] > entries[keys[j]]
+			}
+			return keys[i] < keys[j]
+		})
+		for _, key := range keys[limit:] {
+			delete(entries, key)
+		}
 	}
-	p.dirty = true
+	return len(entries) < before
 }
 
 // add records finished plays as pending and saves the set before returning,
@@ -177,13 +207,36 @@ func (p *pendingCompletions) has(ctx context.Context, key string) bool {
 	return ok && at >= p.clock().Add(-pendingMaxAge).Unix()
 }
 
+// isSettled reports whether the plugin's own retry already ended the play.
+func (p *pendingCompletions) isSettled(ctx context.Context, key string) bool {
+	if p == nil || key == "" {
+		return false
+	}
+	p.lockLoaded(ctx)
+	defer p.mu.Unlock()
+	at, ok := p.settled[key]
+	return ok && at >= p.clock().Add(-pendingMaxAge).Unix()
+}
+
 // remove forgets finished plays whose outcome is final.
-func (p *pendingCompletions) remove(ctx context.Context, keys []string) {
+func (p *pendingCompletions) remove(ctx context.Context, keys []string) { p.end(ctx, keys, false) }
+
+// settle is remove for plays the plugin sent by itself, so that Silo does not
+// know their outcome. Both changes are saved together and only after the
+// AniList write: a plugin that stops in between leaves the play pending, so it
+// may be sent twice but is not lost.
+func (p *pendingCompletions) settle(ctx context.Context, keys []string) { p.end(ctx, keys, true) }
+
+func (p *pendingCompletions) end(ctx context.Context, keys []string, settled bool) {
 	if p == nil || len(keys) == 0 {
 		return
 	}
 	p.lockLoaded(ctx)
 	for _, key := range keys {
+		if settled {
+			p.setSettledLocked(key, p.clock().Unix())
+			p.dirty = true
+		}
 		if _, ok := p.entries[key]; ok {
 			delete(p.entries, key)
 			p.dirty = true
@@ -195,6 +248,7 @@ func (p *pendingCompletions) remove(ctx context.Context, keys []string) {
 			p.removed[key] = true
 		}
 	}
+	p.pruneLocked()
 	p.mu.Unlock()
 	p.save(ctx)
 }
@@ -215,7 +269,7 @@ func (p *pendingCompletions) save(ctx context.Context) {
 		p.mu.Unlock()
 		return
 	}
-	data, err := json.Marshal(persistedPending{Entries: p.entries})
+	data, err := json.Marshal(persistedPending{Entries: p.entries, Settled: p.settled})
 	p.dirty = false
 	p.mu.Unlock()
 	if err == nil {
