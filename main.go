@@ -40,6 +40,9 @@ type server struct {
 	// anilistHTTP sends exports. Nil uses the client every call shares, with
 	// its pacing.
 	anilistHTTP *http.Client
+	// retries tries finished plays that failed again. A nil retries leaves
+	// that to Silo's next sync.
+	retries *playRetries
 
 	// connected holds accounts validated moments ago. See connected_account.go.
 	connected connectedAccounts
@@ -281,6 +284,7 @@ func transportDetail(err error) string {
 
 func main() {
 	srv := &server{mappings: mapping.NewClient(nil), status: newStatusStore(), pending: newPendingCompletions()}
+	srv.retries = newPlayRetries(srv)
 	// Until Silo sends the settings, animap uses its defaults.
 	srv.mappings.ConfigureAnimap(mapping.DefaultAnimapURL, pluginStateDir(pluginID))
 	go srv.startAnimapWithoutConfigure()

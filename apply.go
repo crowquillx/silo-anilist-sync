@@ -35,6 +35,17 @@ const (
 )
 
 func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEventsRequest) (*pluginv1.WatchSyncApplyEventsResponse, error) {
+	response, err := s.applyEvents(ctx, req, false)
+	if err == nil {
+		s.retries.keepFailed(ctx, req, response)
+	}
+	return response, err
+}
+
+// applyEvents applies Silo's events. retry is set when the plugin tries a
+// finished play again itself; failing once more is then not reported on the
+// status page, which already shows the play.
+func (s *server) applyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEventsRequest, retry bool) (*pluginv1.WatchSyncApplyEventsResponse, error) {
 	events := req.GetEvents()
 	if len(events) == 0 {
 		return &pluginv1.WatchSyncApplyEventsResponse{}, nil
@@ -128,7 +139,9 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 		}
 		if reachesAniList[i] || results[i].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
 			outcome := outcomeFor(event, results[i])
-			outcomes = append(outcomes, outcome)
+			if !retry || outcome.status != "retry" {
+				outcomes = append(outcomes, outcome)
+			}
 			if outcome.status == "retry" && failure == "" {
 				failure = outcome.reason
 			}
