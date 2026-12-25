@@ -4,9 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/crowquillx/silo-anilist-sync/internal/testhttp"
 )
 
 // The methods below apply one change with a read and a write, the shape the
@@ -43,7 +44,7 @@ func (c *Client) RemoveScore(ctx context.Context, mediaID int) (bool, error) {
 
 func TestReadMediaEntriesUsesOnePageAndLeavesOutUnlistedAnime(t *testing.T) {
 	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
 		var body struct {
 			Query     string

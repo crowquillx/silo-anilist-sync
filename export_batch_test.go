@@ -9,16 +9,17 @@ import (
 	"maps"
 	"math/rand"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/crowquillx/silo-anilist-sync/anilist"
+	"github.com/crowquillx/silo-anilist-sync/internal/testhttp"
 	"github.com/crowquillx/silo-anilist-sync/mapping"
 )
 
@@ -519,86 +520,92 @@ func (c batchCase) send(t *testing.T, srv *server, fake *batchAniList, size int)
 
 // A batch must end like the sequential exports it replaced, on whatever pages.
 func TestBatchMatchesSequentialExports(t *testing.T) {
-	r, srv := rand.New(rand.NewSource(1)), newBatchServer(nil)
+	t.Parallel()
 	names := slices.Sorted(maps.Keys(wrongPages))
-	paged, refused := 0, 0
-	for i := range 3000 {
-		c := randomBatchCase(r)
-		sequential, single, batch := c.aniList(), c.aniList(), c.aniList()
-		if i%2 == 1 {
-			batch.page = func(_ int, row map[string]any) []any {
-				if r.Intn(2) == 0 {
-					return []any{row}
+	var paged, refused atomic.Int64
+	generated(t, 4, func(t *testing.T, seed int64) {
+		r, srv := rand.New(rand.NewSource(seed)), newBatchServer(nil)
+		for i := range 750 {
+			c := randomBatchCase(r)
+			sequential, single, batch := c.aniList(), c.aniList(), c.aniList()
+			if i%2 == 1 {
+				batch.page = func(_ int, row map[string]any) []any {
+					if r.Intn(2) == 0 {
+						return []any{row}
+					}
+					return wrongPages[names[r.Intn(len(names))]](row)
 				}
-				return wrongPages[names[r.Intn(len(names))]](row)
+			}
+			if i%3 == 0 {
+				// AniList takes a rating and a play only apart.
+				batch.fail = func(_ int, request graphQLRequest) (int, string, bool) {
+					if request.Variables["scoreRaw"] != nil && request.Variables["progress"] != nil && request.Variables["mediaId"] == nil {
+						refused.Add(1)
+						return http.StatusBadRequest, "validation", false
+					}
+					return 0, "", false
+				}
+			}
+			want := c.sequential(t, srv, sequential)
+			srv.pageHints = pageHints{}
+			if got := c.send(t, srv, single, 1); !maps.Equal(got, want) || single.state() != sequential.state() || len(single.requests) > len(sequential.requests) {
+				t.Fatalf("list %v, episodes %v, only existing %v, events %v\nsequential: %s %v\none by one: %s %v",
+					c.list, c.episodes, c.onlyExisting, c.events, sequential.state(), want, single.state(), got)
+			}
+			srv.pageHints.learn(7, i%4 < 2)
+			if got := c.send(t, srv, batch, len(c.events)); !maps.Equal(got, want) || batch.state() != sequential.state() {
+				t.Fatalf("list %v, episodes %v, only existing %v, events %v\nsequential: %s %v\nbatch: %s %v",
+					c.list, c.episodes, c.onlyExisting, c.events, sequential.state(), want, batch.state(), got)
+			}
+			pages, _ := batch.readsOf()
+			paged.Add(int64(len(pages)))
+			// Only pages come on top of what sequential exports take.
+			if batch.fail == nil && len(batch.requests) > len(sequential.requests)+len(pages) {
+				t.Fatalf("batch took %d requests, sequential exports %d", len(batch.requests), len(sequential.requests))
 			}
 		}
-		if i%3 == 0 {
-			// AniList takes a rating and a play only apart.
-			batch.fail = func(_ int, request graphQLRequest) (int, string, bool) {
-				if request.Variables["scoreRaw"] != nil && request.Variables["progress"] != nil && request.Variables["mediaId"] == nil {
-					refused++
-					return http.StatusBadRequest, "validation", false
-				}
-				return 0, "", false
-			}
-		}
-		want := c.sequential(t, srv, sequential)
-		srv.pageHints = pageHints{}
-		if got := c.send(t, srv, single, 1); !maps.Equal(got, want) || single.state() != sequential.state() || len(single.requests) > len(sequential.requests) {
-			t.Fatalf("list %v, episodes %v, only existing %v, events %v\nsequential: %s %v\none by one: %s %v",
-				c.list, c.episodes, c.onlyExisting, c.events, sequential.state(), want, single.state(), got)
-		}
-		srv.pageHints.learn(7, i%4 < 2)
-		if got := c.send(t, srv, batch, len(c.events)); !maps.Equal(got, want) || batch.state() != sequential.state() {
-			t.Fatalf("list %v, episodes %v, only existing %v, events %v\nsequential: %s %v\nbatch: %s %v",
-				c.list, c.episodes, c.onlyExisting, c.events, sequential.state(), want, batch.state(), got)
-		}
-		pages, _ := batch.readsOf()
-		paged += len(pages)
-		// Only pages come on top of what sequential exports take.
-		if batch.fail == nil && len(batch.requests) > len(sequential.requests)+len(pages) {
-			t.Fatalf("batch took %d requests, sequential exports %d", len(batch.requests), len(sequential.requests))
-		}
-	}
-	if paged < 500 || refused < 20 {
-		t.Fatalf("only %d pages and %d refused writes", paged, refused)
+	})
+	if paged.Load() < 500 || refused.Load() < 20 {
+		t.Fatalf("only %d pages and %d refused writes", paged.Load(), refused.Load())
 	}
 }
 
 // Whatever request fails, sending the retried events again must end in the
 // state an undisturbed batch reaches, with a rewatch counted once.
 func TestBatchRecoversFromAFailureAtAnyRequest(t *testing.T) {
-	r, srv := rand.New(rand.NewSource(2)), newBatchServer(nil)
-	for name, failure := range map[string]struct {
-		status  int
-		message string
-		commit  bool
-	}{
-		"dropped after commit": {1, "connection reset by peer", true},
-		"bad gateway":          {http.StatusBadGateway, "bad gateway", false},
-		"rejected token":       {http.StatusBadRequest, "Invalid token", false},
-	} {
-		for range 200 {
-			c := randomBatchCase(r)
-			undisturbed := c.aniList()
-			want := c.send(t, srv, undisturbed, len(c.events))
-			for at := 1; at <= len(undisturbed.requests); at++ {
-				fake := c.aniList()
-				fake.fail = func(n int, _ graphQLRequest) (int, string, bool) {
-					if n != at {
-						return 0, "", false
+	t.Parallel()
+	generated(t, 2, func(t *testing.T, seed int64) {
+		r, srv := rand.New(rand.NewSource(seed)), newBatchServer(nil)
+		for name, failure := range map[string]struct {
+			status  int
+			message string
+			commit  bool
+		}{
+			"dropped after commit": {1, "connection reset by peer", true},
+			"bad gateway":          {http.StatusBadGateway, "bad gateway", false},
+			"rejected token":       {http.StatusBadRequest, "Invalid token", false},
+		} {
+			for range 100 {
+				c := randomBatchCase(r)
+				undisturbed := c.aniList()
+				want := c.send(t, srv, undisturbed, len(c.events))
+				for at := 1; at <= len(undisturbed.requests); at++ {
+					fake := c.aniList()
+					fake.fail = func(n int, _ graphQLRequest) (int, string, bool) {
+						if n != at {
+							return 0, "", false
+						}
+						return failure.status, failure.message, failure.commit
 					}
-					return failure.status, failure.message, failure.commit
-				}
-				got := c.send(t, srv, fake, len(c.events))
-				if fake.state() != undisturbed.state() {
-					t.Fatalf("%s at request %d: list %v, only existing %v, events %v\nwant %s %v\ngot %s %v",
-						name, at, c.list, c.onlyExisting, c.events, undisturbed.state(), want, fake.state(), got)
+					got := c.send(t, srv, fake, len(c.events))
+					if fake.state() != undisturbed.state() {
+						t.Fatalf("%s at request %d: list %v, only existing %v, events %v\nwant %s %v\ngot %s %v",
+							name, at, c.list, c.onlyExisting, c.events, undisturbed.state(), want, fake.state(), got)
+					}
 				}
 			}
 		}
-	}
+	})
 }
 
 func TestFailedWriteRetriesOnlyTheEventsRelyingOnIt(t *testing.T) {
@@ -669,7 +676,7 @@ func TestTokenRejectedMidBatchKeepsUnfinishedPlays(t *testing.T) {
 }
 
 func TestVerifiedZeroStopsJoinTheBatch(t *testing.T) {
-	silo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	silo := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v2/profiles" {
 			_, _ = w.Write([]byte(`{"items":[{"id":"profile-a","is_primary":true}]}`))
 			return
@@ -855,29 +862,35 @@ func TestHangingMappingServiceDoesNotStarveTheBatch(t *testing.T) {
 // A play that finishes while a batch holds an older copy of its anime must
 // keep its progress, and must not wait near Silo's 120 s deadline.
 func TestLivePlayDuringABatchKeepsItsProgress(t *testing.T) {
+	t.Parallel()
 	for _, listed := range []bool{true, false} {
-		var slowest time.Duration
-		for arrival := time.Duration(0); arrival < 130*time.Second; arrival += 500 * time.Millisecond {
-			synctest.Test(t, func(t *testing.T) {
-				fake, events := batchOf24(listed)
-				fake.delay = 2500 * time.Millisecond
-				srv := newBatchServer(fake)
-				var running sync.WaitGroup
-				running.Go(func() { applyBatch(t, srv, context.Background(), events...) })
-				time.Sleep(arrival)
-				start := time.Now()
-				wantStatuses(t, applyBatch(t, srv, context.Background(), showEvent("live", 10, 5)), statusApplied)
-				slowest = max(slowest, time.Since(start))
-				running.Wait()
-				if fake.list[10].progress != 5 {
-					t.Fatalf("play at %v: progress lowered to %d", arrival, fake.list[10].progress)
-				}
-			})
-		}
-		// An anime is locked for one read and one write.
-		if slowest > 4*2500*time.Millisecond {
-			t.Fatalf("listed %v: a play waited %v", listed, slowest)
-		}
+		t.Run(fmt.Sprintf("listed %v", listed), func(t *testing.T) {
+			t.Parallel()
+			var slowest time.Duration
+			mappings := newBatchServer(nil).mappings // read once
+			for arrival := time.Duration(0); arrival < 130*time.Second; arrival += 500 * time.Millisecond {
+				synctest.Test(t, func(t *testing.T) {
+					fake, events := batchOf24(listed)
+					fake.delay = 2500 * time.Millisecond
+					srv := newBatchServer(fake)
+					srv.mappings = mappings
+					var running sync.WaitGroup
+					running.Go(func() { applyBatch(t, srv, context.Background(), events...) })
+					time.Sleep(arrival)
+					start := time.Now()
+					wantStatuses(t, applyBatch(t, srv, context.Background(), showEvent("live", 10, 5)), statusApplied)
+					slowest = max(slowest, time.Since(start))
+					running.Wait()
+					if fake.list[10].progress != 5 {
+						t.Fatalf("play at %v: progress lowered to %d", arrival, fake.list[10].progress)
+					}
+				})
+			}
+			// An anime is locked for one read and one write.
+			if slowest > 4*2500*time.Millisecond {
+				t.Fatalf("a play waited %v", slowest)
+			}
+		})
 	}
 }
 

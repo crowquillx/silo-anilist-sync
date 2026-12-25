@@ -14,47 +14,49 @@ import (
 )
 
 func TestGetAccountReusesTheAccountThatJustConnectedOnce(t *testing.T) {
-	fake := &fakeAniList{}
-	fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
-		w.WriteHeader(http.StatusBadRequest)
-		writeJSON(w, map[string]any{"errors": []map[string]any{{"message": "Invalid token"}}})
+	onSimulatedTime(t, func(t *testing.T) {
+		fake := &fakeAniList{}
+		fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, map[string]any{"errors": []map[string]any{{"message": "Invalid token"}}})
+		})
+		seen := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		srv := &server{status: &statusStore{now: func() time.Time { return seen }}}
+		request := &pluginv1.WatchSyncGetAccountRequest{Context: authContext("7")}
+		srv.onAuthorized(context.Background(), anilist.Account{
+			ID: 7, Name: "tester", AvatarURL: "http://x/y.png", ProfileURL: "https://anilist.co/user/tester",
+		}, "token")
+
+		seen = seen.Add(time.Second)
+		resp, err := srv.GetAccount(context.Background(), request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		account := resp.GetAccount()
+		if resp.GetFault() != nil || account.GetExternalSubject() != "7" || account.GetUsername() != "tester" ||
+			account.GetAvatarUrl() != "http://x/y.png" || account.GetProfileUrl() != "https://anilist.co/user/tester" {
+			t.Fatalf("response = %#v", resp)
+		}
+		if len(fake.requests) != 0 {
+			t.Fatalf("GetAccount sent %d AniList requests right after connecting", len(fake.requests))
+		}
+		_, accounts := srv.status.snapshot(context.Background())
+		if len(accounts) != 1 || accounts[0].Name != "tester" || accounts[0].Capability != "anilist" || !accounts[0].LastSeenAt.Equal(seen) {
+			t.Fatalf("status = %#v", accounts)
+		}
+
+		// The token was revoked in the meantime, so the next call must notice.
+		resp, err = srv.GetAccount(context.Background(), request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL || len(fake.requests) != 1 {
+			t.Fatalf("fault = %#v after %d requests", resp.GetFault(), len(fake.requests))
+		}
+		if _, accounts = srv.status.snapshot(context.Background()); !accounts[0].NeedsReconnect {
+			t.Fatal("a revoked token did not flag the account for reconnecting")
+		}
 	})
-	seen := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	srv := &server{status: &statusStore{now: func() time.Time { return seen }}}
-	request := &pluginv1.WatchSyncGetAccountRequest{Context: authContext("7")}
-	srv.onAuthorized(context.Background(), anilist.Account{
-		ID: 7, Name: "tester", AvatarURL: "http://x/y.png", ProfileURL: "https://anilist.co/user/tester",
-	}, "token")
-
-	seen = seen.Add(time.Second)
-	resp, err := srv.GetAccount(context.Background(), request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	account := resp.GetAccount()
-	if resp.GetFault() != nil || account.GetExternalSubject() != "7" || account.GetUsername() != "tester" ||
-		account.GetAvatarUrl() != "http://x/y.png" || account.GetProfileUrl() != "https://anilist.co/user/tester" {
-		t.Fatalf("response = %#v", resp)
-	}
-	if len(fake.requests) != 0 {
-		t.Fatalf("GetAccount sent %d AniList requests right after connecting", len(fake.requests))
-	}
-	_, accounts := srv.status.snapshot(context.Background())
-	if len(accounts) != 1 || accounts[0].Name != "tester" || accounts[0].Capability != "anilist" || !accounts[0].LastSeenAt.Equal(seen) {
-		t.Fatalf("status = %#v", accounts)
-	}
-
-	// The token was revoked in the meantime, so the next call must notice.
-	resp, err = srv.GetAccount(context.Background(), request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL || len(fake.requests) != 1 {
-		t.Fatalf("fault = %#v after %d requests", resp.GetFault(), len(fake.requests))
-	}
-	if _, accounts = srv.status.snapshot(context.Background()); !accounts[0].NeedsReconnect {
-		t.Fatal("a revoked token did not flag the account for reconnecting")
-	}
 }
 
 func TestConnectedAccountIsOnlyForItsTokenAndExpires(t *testing.T) {

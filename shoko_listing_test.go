@@ -15,9 +15,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/crowquillx/silo-anilist-sync/internal/testhttp"
 	"github.com/crowquillx/silo-anilist-sync/silostate"
 )
 
@@ -254,33 +256,43 @@ func (m *siloModel) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func (m *siloModel) listing(after string) *http.Response {
-	var rows []object
+	type row struct {
+		series  *modelSeries
+		episode *modelEpisode
+	}
+	var rows []row
 	for _, s := range m.series {
 		for _, e := range s.episodes {
-			served, _ := s.served(e)
-			present := slices.ContainsFunc(served, func(f modelFile) bool { return !m.disabled[f.library] })
-			if e.id <= after || !present {
+			if e.id <= after {
 				continue
 			}
-			versions := []object{}
-			for _, f := range e.files {
-				if !m.disabled[f.library] {
-					versions = append(versions, object{"library_id": strconv.Itoa(f.library), "resolution": strconv.Itoa(f.height) + "p", "file_path": f.path})
-				}
+			served, _ := s.served(e)
+			if slices.ContainsFunc(served, func(f modelFile) bool { return !m.disabled[f.library] }) {
+				rows = append(rows, row{s, e})
 			}
-			rows = append(rows, object{"content_id": e.id, "type": "episode", "series_id": s.id, "season_number": e.season, "episode_number": e.number, "tvdb_id": e.id, "versions": versions})
 		}
 	}
-	slices.SortFunc(rows, func(a, b object) int { return cmp.Compare(a["content_id"].(string), b["content_id"].(string)) })
+	slices.SortFunc(rows, func(a, b row) int { return cmp.Compare(a.episode.id, b.episode.id) })
 	page := object{"has_more": false}
 	if len(rows) > m.pageSize {
 		rows = rows[:m.pageSize]
-		page = object{"has_more": true, "next_cursor": rows[m.pageSize-1]["content_id"]}
+		page = object{"has_more": true, "next_cursor": rows[m.pageSize-1].episode.id}
+	}
+	var items []object
+	for _, row := range rows {
+		versions := []object{}
+		for _, f := range row.episode.files {
+			if !m.disabled[f.library] {
+				versions = append(versions, object{"library_id": strconv.Itoa(f.library), "resolution": strconv.Itoa(f.height) + "p", "file_path": f.path})
+			}
+		}
+		e := row.episode
+		items = append(items, object{"content_id": e.id, "type": "episode", "series_id": row.series.id, "season_number": e.season, "episode_number": e.number, "tvdb_id": e.id, "versions": versions})
 	}
 	if m.afterPage != nil {
 		m.afterPage(m.pages)
 	}
-	return modelJSON(object{"items": rows, "page": page})
+	return modelJSON(object{"items": items, "page": page})
 }
 
 // modelPacer is shared, as a new one holds its second request back until it
@@ -291,10 +303,9 @@ var modelPacer = silostate.NewPacer(time.Microsecond)
 // The first is nil when those reads fail.
 func (m *siloModel) indexes(t *testing.T, profile string) (own, listed *shokoIndex, err error) {
 	t.Helper()
-	old := http.DefaultTransport
-	http.DefaultTransport = m
-	defer func() { http.DefaultTransport = old }()
-	client := silostate.NewClient(silostate.Config{BaseURL: "http://silo", APIKey: "key", ProfileID: profile})
+	silo := testhttp.Serve(m)
+	defer silo.Close()
+	client := silostate.NewClient(silostate.Config{BaseURL: silo.URL, APIKey: "key", ProfileID: profile})
 	own, _ = buildShokoIndex(context.Background(), client, time.Unix(0, 0))
 	m.requests, m.pages, m.seasons = 0, 0, 0
 	listed, err = buildShokoIndex(context.Background(), &listedCatalog{Client: client.Paced(modelPacer)}, time.Unix(0, 0))
@@ -474,29 +485,26 @@ func randomModel(rng *rand.Rand) *siloModel {
 }
 
 func TestListingGivesTheSameIndexForRandomCatalogs(t *testing.T) {
-	compareRandomCatalogs(t, 0, 60)
-}
-
-func compareRandomCatalogs(t *testing.T, from, to uint64) {
-	compared, used := 0, 0
-	for seed := from; seed < to; seed++ {
-		m := randomModel(rand.New(rand.NewPCG(seed, 1)))
+	t.Parallel()
+	var compared, used atomic.Int64
+	generated(t, 60, func(t *testing.T, seed int64) {
+		m := randomModel(rand.New(rand.NewPCG(uint64(seed), 1)))
 		for _, profile := range []string{"p", "main"} {
 			own, listed, err := m.indexes(t, profile)
 			if own == nil {
-				t.Fatalf("seed %d: the profile's own reads failed", seed)
+				t.Fatal("the profile's own reads failed")
 			}
 			if err != nil || indexDiff(own, listed) != "" {
-				t.Fatalf("seed %d, profile %s %+v: err %v, %s", seed, profile, m.profiles[profile], err, indexDiff(own, listed))
+				t.Fatalf("profile %s %+v: err %v, %s", profile, m.profiles[profile], err, indexDiff(own, listed))
 			}
-			compared++
+			compared.Add(1)
 			if m.pages > 0 {
-				used++
+				used.Add(1)
 			}
 		}
-	}
-	if used < compared/2 {
-		t.Errorf("only %d of %d indexes used the listing", used, compared)
+	})
+	if used.Load() < compared.Load()/2 {
+		t.Errorf("only %d of %d indexes used the listing", used.Load(), compared.Load())
 	}
 }
 
@@ -604,14 +612,18 @@ func TestIndexKeepsToTheProfilesReads(t *testing.T) {
 // Shows change while the listing is read: episodes move to other IDs, before
 // or after the cursor, so their rows go missing or come twice.
 func TestVFSShowsAreFoundWhileTheCatalogChanges(t *testing.T) {
-	for seed := range uint64(60) {
-		rng := rand.New(rand.NewPCG(seed, 2))
-		m := newSiloModel(15, mostly([]string{"ordinary", "vfs", "renumbered"}[seed%3]))
+	t.Parallel()
+	generated(t, 60, func(t *testing.T, seed int64) {
+		rng := rand.New(rand.NewPCG(uint64(seed), 2))
+		kind := mostly([]string{"ordinary", "vfs", "renumbered"}[seed%3])
+		m := newSiloModel(15, kind)
 		want := map[string]bool{}
 		for i, s := range m.series {
-			want[s.id[1:]] = mostly([]string{"ordinary", "vfs", "renumbered"}[seed%3])(i) != "ordinary"
+			want[s.id[1:]] = kind(i) != "ordinary"
 		}
-		client := silostate.NewClient(silostate.Config{BaseURL: "http://silo", APIKey: "key", ProfileID: "p"})
+		silo := testhttp.Serve(m)
+		defer silo.Close()
+		client := silostate.NewClient(silostate.Config{BaseURL: silo.URL, APIKey: "key", ProfileID: "p"})
 		m.afterPage = func(int) {
 			for _, s := range m.series {
 				for _, e := range s.episodes {
@@ -621,17 +633,14 @@ func TestVFSShowsAreFoundWhileTheCatalogChanges(t *testing.T) {
 				}
 			}
 		}
-		old := http.DefaultTransport
-		http.DefaultTransport = m
 		index, err := buildShokoIndex(context.Background(), &listedCatalog{Client: client}, time.Unix(0, 0))
-		http.DefaultTransport = old
 		if err != nil {
 			t.Fatal(err)
 		}
 		for id, vfs := range want {
 			if index.isShow(map[string]string{"tvdb": id}) != vfs {
-				t.Fatalf("seed %d: show %s VFS = %v, want %v", seed, id, !vfs, vfs)
+				t.Fatalf("show %s VFS = %v, want %v", id, !vfs, vfs)
 			}
 		}
-	}
+	})
 }
