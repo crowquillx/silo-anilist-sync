@@ -6,16 +6,18 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/crowquillx/silo-anilist-sync/anilist"
 )
 
-// maxAnimePerRead is how many anime one page read covers. Those already on the
-// list stay locked until written, so it also bounds how long a play that
-// finishes meanwhile waits: one read and twelve paced writes, well under
-// Silo's 120 s call deadline.
-const maxAnimePerRead = 12
+const (
+	// maxAnimePerRead is how many anime one page read covers.
+	maxAnimePerRead = 12
+	// pagePause is how long pages are left alone after one failed.
+	pagePause = time.Hour
+)
 
 // errDeferred marks an anime the call has no time left for.
 var errDeferred = errors.New("deferred to a later call")
@@ -29,11 +31,9 @@ type plannedExport struct {
 	targets map[int]int
 	ids     []int
 
-	// tried counts the ids applied to the local entries so far.
-	tried   int
+	// done counts the ids finished so far.
+	done    int
 	changed bool
-	// needs are the anime whose write the event's result depends on.
-	needs []int
 	// err ends the event.
 	err error
 }
@@ -47,22 +47,27 @@ func newPlannedExport(event *pluginv1.WatchSyncEvent, targets map[int]int) *plan
 	return export
 }
 
-// exportBatch applies the events of one call. It reads each anime once,
-// applies the events in order to that copy, and writes each changed anime once.
+// exportBatch applies the events of one call, one anime after the other: it
+// reads the anime, applies all its events in order, and writes the result at
+// once.
+//
+// A page of several anime only serves to find those that need no write.
+// Nothing is written on the strength of a page, and an anime it does not
+// settle, for whatever reason, is read on its own as if there were no page.
 type exportBatch struct {
 	client       *anilist.Client
 	locks        *entryLocks
+	pages        *pageHints
 	userID       int
 	onlyExisting bool
 	exports      []*plannedExport
-	// unwritten are the changed anime whose write has not ended.
-	unwritten map[int]bool
+	// writeRepeated is set once the batch has made a failed write again.
+	writeRepeated bool
 }
 
 // apply runs the batch. A rejected credential ends it and is returned; the
 // events finished before that still have a result.
 func (b *exportBatch) apply(ctx context.Context) *pluginv1.WatchSyncFault {
-	b.unwritten = make(map[int]bool)
 	var ids []int
 	for _, export := range b.exports {
 		ids = append(ids, export.ids...)
@@ -70,118 +75,171 @@ func (b *exportBatch) apply(ctx context.Context) *pluginv1.WatchSyncFault {
 	// An event moves to its next anime only when the earlier ones succeeded,
 	// so the anime are taken in the order of an event's own ids.
 	slices.Sort(ids)
-	perRead := maxAnimePerRead
-	if len(b.exports) == 1 {
-		// A play on its own must not pay for a page that may show nothing.
-		perRead = 1
-	}
-	for chunk := range slices.Chunk(slices.Compact(ids), perRead) {
-		if err := b.applyAnime(ctx, chunk); err != nil {
+	ids = slices.Compact(ids)
+	paged := 0 // how many of the ids pages have covered
+	var settled map[int]bool
+	for i, id := range ids {
+		// A play on its own must not take more requests than its own.
+		if i >= paged && len(b.exports) > 1 && len(ids)-i > 1 && b.pages.worthwhile(b.userID) {
+			paged = min(i+maxAnimePerRead, len(ids))
+			settled = b.settledOnPage(ctx, ids[i:paged])
+		}
+		if settled[id] {
+			for _, export := range b.waitingFor(id) {
+				export.done++
+			}
+			continue
+		}
+		if err := b.applyAnime(ctx, id); err != nil {
 			return faultFromError(err)
 		}
 	}
 	return nil
 }
 
-// applyAnime applies every event's changes to the given anime. It returns an
-// error only for a rejected credential; any other error stays with the events
-// it concerns.
-func (b *exportBatch) applyAnime(ctx context.Context, ids []int) error {
-	ids = slices.DeleteFunc(slices.Clone(ids), func(id int) bool {
-		return !slices.ContainsFunc(b.exports, func(e *plannedExport) bool { return e.err == nil && slices.Contains(e.ids, id) })
-	})
-	if len(ids) == 0 {
+// waitingFor returns the events to apply to the anime.
+func (b *exportBatch) waitingFor(id int) []*plannedExport {
+	var waiting []*plannedExport
+	for _, export := range b.exports {
+		if export.err == nil && slices.Contains(export.ids, id) {
+			waiting = append(waiting, export)
+		}
+	}
+	return waiting
+}
+
+// settledOnPage reads the anime as one page and returns those whose entry
+// already has all that their events would write.
+func (b *exportBatch) settledOnPage(ctx context.Context, ids []int) map[int]bool {
+	if deadlineTooClose(ctx, b.client, 1+requestsPerEvent) {
 		return nil
 	}
-	unlock, err := b.lock(ctx, ids)
-	defer unlock(ids...)
-	entries, failed := make(map[int]*anilist.MediaEntry), make(map[int]error)
+	entries, err := b.client.ReadMediaEntries(ctx, ids)
+	if err != nil {
+		b.pages.failed()
+		return nil
+	}
+	settled := make(map[int]bool)
+	for _, id := range ids {
+		entry := entries[id]
+		if entry != nil && !slices.ContainsFunc(b.waitingFor(id), func(export *plannedExport) bool {
+			changed, err := b.change(entry, export.event, export.targets[id])
+			return changed || err != nil
+		}) {
+			settled[id] = true
+		}
+	}
+	b.pages.learn(b.userID, len(settled) > 0)
+	return settled
+}
+
+// applyAnime applies the waiting events to an anime. It returns only a
+// rejected credential, which leaves them unfinished.
+func (b *exportBatch) applyAnime(ctx context.Context, id int) error {
+	waiting := b.waitingFor(id)
+	if len(waiting) == 0 {
+		return nil
+	}
+	unlock, err := b.lock(ctx, id)
+	defer unlock()
+	relying, written := waiting, false
+	changedBefore := make(map[*plannedExport]bool)
+	for _, export := range waiting {
+		changedBefore[export] = export.changed
+	}
 	if err == nil {
-		entries, err = b.read(ctx, ids)
+		relying, written, err = b.applyTogether(ctx, id, waiting)
+	}
+	if written && err != nil {
+		switch faultFromError(err).GetCode() {
+		case pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY:
+			// The write may have arrived although its answer did not. A new
+			// read shows it, and only what is missing is written again.
+			if !b.writeRepeated && !errors.Is(err, errDeferred) && !deadlineTooClose(ctx, b.client, requestsPerEvent) {
+				b.writeRepeated = true
+				relying, _, err = b.applyTogether(ctx, id, relying)
+			}
+		case pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT:
+			// AniList refused what the events add up to, perhaps because of
+			// one of them, so each gets a read and a write of its own.
+			if len(relying) > 1 {
+				for _, export := range relying {
+					export.changed = changedBefore[export]
+					err = errDeferred
+					if !deadlineTooClose(ctx, b.client, requestsPerEvent) {
+						_, _, err = b.applyTogether(ctx, id, []*plannedExport{export})
+					}
+					if isInvalidCredential(err) {
+						return err
+					}
+					if err != nil {
+						export.err = err
+					}
+				}
+				relying, err = nil, nil
+			}
+		}
 	}
 	if isInvalidCredential(err) {
 		return err
 	}
-	var alone []int
 	if err != nil {
-		for _, id := range ids {
-			failed[id] = err
-		}
-	} else if alone = b.readAlone(ids, entries); len(alone) > 0 {
-		// Nothing read for these is used, so others may have them meanwhile.
-		unlock(alone...)
-		ids = slices.DeleteFunc(slices.Clone(ids), func(id int) bool { return slices.Contains(alone, id) })
-	}
-
-	var order []int
-	for _, export := range b.exports {
-		for export.err == nil && export.tried < len(export.ids) && slices.Contains(ids, export.ids[export.tried]) {
-			id := export.ids[export.tried]
-			if export.err = failed[id]; export.err != nil {
-				break
-			}
-			var changed bool
-			if changed, export.err = b.change(entries[id], export.event, export.targets[id]); export.err != nil {
-				break
-			}
-			export.tried++
-			export.changed = export.changed || changed
-			// An event that found its progress already there because of an
-			// earlier event depends on that event's write as well.
-			if entries[id].Changed() {
-				export.needs = append(export.needs, id)
-				if !b.unwritten[id] {
-					b.unwritten[id] = true
-					order = append(order, id)
-				}
-			}
+		for _, export := range relying {
+			export.err = err
 		}
 	}
-	for _, id := range ids {
-		if !b.unwritten[id] {
-			unlock(id)
-		}
-	}
-
-	for _, id := range order {
-		err := errDeferred
-		if !deadlineTooClose(ctx, b.client, 1) {
-			err = b.client.SaveMediaEntry(ctx, entries[id])
-		}
-		if isInvalidCredential(err) {
-			return err
-		}
-		unlock(id)
-		delete(b.unwritten, id)
-		failed[id] = err
-	}
-	// A failed write outranks a later rejection of the same event: the event
-	// must come back so that write is repeated.
-	for _, export := range b.exports {
-		for _, id := range export.needs {
-			if failed[id] != nil {
-				export.err = failed[id]
-				break
-			}
-		}
-	}
-	for _, id := range alone {
-		if err := b.applyAnime(ctx, []int{id}); err != nil {
-			return err
+	for _, export := range waiting {
+		if export.err == nil {
+			export.done++
 		}
 	}
 	return nil
 }
 
-// lock takes the anime's locks, giving up while the call can still answer.
-func (b *exportBatch) lock(ctx context.Context, ids []int) (func(...int), error) {
+// applyTogether reads the anime, applies the events in order and writes the
+// result once. An event the entry rules out ends with that error. For any
+// other error it returns the events that share it, and whether it came from
+// the write.
+func (b *exportBatch) applyTogether(ctx context.Context, id int, exports []*plannedExport) (relying []*plannedExport, written bool, err error) {
+	entry, err := b.client.ReadMediaEntry(ctx, id)
+	if err != nil {
+		return exports, false, err
+	}
+	ruledOut := false
+	for _, export := range exports {
+		changed, err := b.change(entry, export.event, export.targets[id])
+		if err != nil {
+			export.err, ruledOut = err, true
+			continue
+		}
+		export.changed = export.changed || changed
+		// An event that found its progress already there because of an
+		// earlier event depends on that event's write as well.
+		if entry.Changed() {
+			relying = append(relying, export)
+		}
+	}
+	if !entry.Changed() {
+		if entry.Listed() && !ruledOut {
+			b.pages.learn(b.userID, true) // a page could have settled it
+		}
+		return nil, false, nil
+	}
+	if deadlineTooClose(ctx, b.client, 1) {
+		return relying, false, errDeferred
+	}
+	return relying, true, b.client.SaveMediaEntry(ctx, entry)
+}
+
+// lock takes the anime's lock, giving up while the call can still answer.
+func (b *exportBatch) lock(ctx context.Context, id int) (func(), error) {
 	waitCtx := ctx
 	if deadline, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
 		waitCtx, cancel = context.WithDeadline(ctx, deadline.Add(-timeNeeded(b.client, requestsPerEvent)))
 		defer cancel()
 	}
-	unlock, err := b.locks.lock(waitCtx, b.userID, ids)
+	unlock, err := b.locks.lock(waitCtx, b.userID, id)
 	switch {
 	case err != nil && ctx.Err() == nil:
 		err = errDeferred
@@ -191,38 +249,6 @@ func (b *exportBatch) lock(ctx context.Context, ids []int) (func(...int), error)
 		err = errDeferred
 	}
 	return unlock, err
-}
-
-// read returns the anime's entries. Several are read as a page, which can lack
-// some of them.
-func (b *exportBatch) read(ctx context.Context, ids []int) (map[int]*anilist.MediaEntry, error) {
-	if len(ids) == 1 {
-		entry, err := b.client.ReadMediaEntry(ctx, ids[0])
-		return map[int]*anilist.MediaEntry{ids[0]: entry}, err
-	}
-	entries, err := b.client.ReadMediaEntries(ctx, ids)
-	// An error that retrying cannot fix would reject every event, so it has to
-	// come from an anime's own read.
-	if err != nil && faultFromError(err).GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT {
-		return nil, nil
-	}
-	return entries, err
-}
-
-// readAlone returns the anime to read and write one at a time after the
-// others: those the page did not show with an entry, and those an event
-// reaches only after such an anime.
-func (b *exportBatch) readAlone(ids []int, entries map[int]*anilist.MediaEntry) []int {
-	var alone []int
-	for _, id := range ids {
-		if entries[id] == nil || slices.ContainsFunc(b.exports, func(e *plannedExport) bool {
-			return e.err == nil && slices.Contains(e.ids, id) &&
-				slices.ContainsFunc(e.ids, func(other int) bool { return other < id && slices.Contains(alone, other) })
-		}) {
-			alone = append(alone, id)
-		}
-	}
-	return alone
 }
 
 func (b *exportBatch) change(entry *anilist.MediaEntry, event *pluginv1.WatchSyncEvent, progress int) (bool, error) {
@@ -238,16 +264,13 @@ func (b *exportBatch) change(entry *anilist.MediaEntry, event *pluginv1.WatchSyn
 // result is an event's outcome, or nil while it is not finished.
 func (b *exportBatch) result(export *plannedExport) *pluginv1.WatchSyncApplyResult {
 	eventID := export.event.GetEventId()
-	if slices.ContainsFunc(export.needs, func(id int) bool { return b.unwritten[id] }) {
-		return nil
-	}
 	if errors.Is(export.err, errDeferred) {
 		return deferredResult(eventID)
 	}
 	if export.err != nil {
 		return applyErrorResult(eventID, export.err)
 	}
-	if export.tried < len(export.ids) {
+	if export.done < len(export.ids) {
 		return nil
 	}
 	result := &pluginv1.WatchSyncApplyResult{EventId: eventID, Status: pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE}
@@ -268,6 +291,39 @@ func isInvalidCredential(err error) bool {
 	return err != nil && faultFromError(err).GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL
 }
 
+// pageHints remembers whether page reads are of use. A page costs a request
+// and saves one for every anime it settles, so an account's anime are read as
+// pages only after one of them needed no write, and until a page settles
+// none. The zero value is ready.
+type pageHints struct {
+	mu         sync.Mutex
+	pays       map[int]bool
+	pausedTill time.Time
+}
+
+func (p *pageHints) worthwhile(userID int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pays[userID] && !time.Now().Before(p.pausedTill)
+}
+
+func (p *pageHints) learn(userID int, pays bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pays == nil {
+		p.pays = make(map[int]bool)
+	}
+	p.pays[userID] = pays
+}
+
+// failed pauses pages for every account, in case AniList no longer answers
+// them.
+func (p *pageHints) failed() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pausedTill = time.Now().Add(pagePause)
+}
+
 type entryKey struct{ userID, mediaID int }
 
 // entryLocks lets one call at a time work on an account's entry, from its read
@@ -279,46 +335,32 @@ type entryLocks struct {
 	held map[entryKey]chan struct{}
 }
 
-// lock locks the account's entries. The IDs must be in ascending order, so
-// that two calls never wait for each other. The returned function unlocks
-// some of them; unlocking one again does nothing. It must be called even
-// after an error, which leaves the entries locked so far locked.
-func (l *entryLocks) lock(ctx context.Context, userID int, ids []int) (func(...int), error) {
-	mine := make(map[entryKey]chan struct{}, len(ids))
-	unlock := func(ids ...int) {
+// lock locks an account's entry. The returned function unlocks it, and does
+// nothing after an error.
+func (l *entryLocks) lock(ctx context.Context, userID, mediaID int) (func(), error) {
+	key := entryKey{userID, mediaID}
+	for {
 		l.mu.Lock()
-		defer l.mu.Unlock()
-		for _, id := range ids {
-			key := entryKey{userID, id}
-			if released, ok := mine[key]; ok {
-				close(released)
-				delete(mine, key)
-				delete(l.held, key)
+		released, busy := l.held[key]
+		if !busy {
+			if l.held == nil {
+				l.held = make(map[entryKey]chan struct{})
 			}
-		}
-	}
-	for _, id := range ids {
-		key := entryKey{userID, id}
-		for mine[key] == nil {
-			l.mu.Lock()
-			released, busy := l.held[key]
-			if !busy {
-				if l.held == nil {
-					l.held = make(map[entryKey]chan struct{})
-				}
-				mine[key] = make(chan struct{})
-				l.held[key] = mine[key]
-			}
+			released = make(chan struct{})
+			l.held[key] = released
 			l.mu.Unlock()
-			if !busy {
-				break
-			}
-			select {
-			case <-released:
-			case <-ctx.Done():
-				return unlock, ctx.Err()
-			}
+			return func() {
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				delete(l.held, key)
+				close(released)
+			}, nil
+		}
+		l.mu.Unlock()
+		select {
+		case <-released:
+		case <-ctx.Done():
+			return func() {}, ctx.Err()
 		}
 	}
-	return unlock, nil
 }
