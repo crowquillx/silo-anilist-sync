@@ -127,6 +127,10 @@ func (c *Client) startAnimapLoad() bool {
 // loadAnimap installs animap's saved copy when there is a usable one, unless
 // animap was reconfigured meanwhile.
 func (c *Client) loadAnimap(url, dir string) {
+	// Versions up to 0.12.0 left "animap-*.json.tmp" and "animap-meta-*.tmp".
+	for _, file := range []string{animapFile, animapMetaFile, "animap"} {
+		removeTemporary(dir, file, time.Now().Add(-staleTemporary))
+	}
 	index, meta, err := c.readAnimap(dir)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -208,12 +212,12 @@ func (j animapJob) fetch(ctx context.Context) (*animapIndex, animapMeta, error) 
 	if err != nil {
 		return nil, animapMeta{}, err
 	}
-	index, meta, err := j.receive(resp.Body, want, meta)
+	index, meta, stored, err := j.receive(resp.Body, want, meta)
 	if err != nil {
 		return nil, animapMeta{}, err
 	}
 	meta.FetchedAt = j.now().UTC()
-	if j.dir != "" {
+	if stored {
 		// The file is already in place; a failed meta write only means the
 		// next start downloads it again.
 		_ = saveMeta(j.dir, animapMetaFile, meta)
@@ -264,57 +268,35 @@ func animapChecksum(ctx context.Context, client *http.Client, dataURL string) (s
 	return strings.ToLower(fields[0]), nil
 }
 
-// receiveAnimap streams a download into the state directory (or a temporary
-// file without one) while hashing and parsing it, so the 11 MB document is
-// never held in memory. The file replaces the saved copy only once its
-// checksum and content check out.
-func (j animapJob) receive(body io.Reader, want string, meta animapMeta) (*animapIndex, animapMeta, error) {
-	dir := j.dir
-	if dir != "" {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			dir = ""
-		}
-	}
-	tmp, err := os.CreateTemp(dir, "animap-*.json.tmp")
-	if err != nil {
-		return nil, meta, fmt.Errorf("store animap: %w", err)
-	}
-	keep := false
-	defer func() {
-		tmp.Close()
-		if !keep {
-			os.Remove(tmp.Name())
-		}
-	}()
+// receive streams a download into the state directory while hashing and
+// parsing it, so the 11 MB document is never held in memory. The file replaces
+// the saved copy only once its checksum and content check out. stored reports
+// whether it did; the index works without it.
+func (j animapJob) receive(body io.Reader, want string, meta animapMeta) (index *animapIndex, _ animapMeta, stored bool, _ error) {
+	tmp := newTemporary(j.dir, animapFile)
+	defer tmp.discard()
 	hash := sha256.New()
 	limited := &io.LimitedReader{R: body, N: maxAnimapSize + 1}
 	tee := io.TeeReader(limited, io.MultiWriter(hash, tmp))
 	index, parseErr := parseAnimap(tee)
 	// Read what the parser left so the checksum covers the whole file.
 	if _, err := io.Copy(io.Discard, tee); err != nil {
-		return nil, meta, fmt.Errorf("download animap: %w", err)
+		return nil, meta, false, fmt.Errorf("download animap: %w", err)
 	}
 	if limited.N <= 0 {
-		return nil, meta, fmt.Errorf("animap exceeds %d bytes", maxAnimapSize)
+		return nil, meta, false, fmt.Errorf("animap exceeds %d bytes", maxAnimapSize)
 	}
 	if got := hex.EncodeToString(hash.Sum(nil)); got != want {
-		return nil, meta, fmt.Errorf("animap checksum mismatch: got %s, release says %s", got, want)
+		return nil, meta, false, fmt.Errorf("animap checksum mismatch: got %s, release says %s", got, want)
 	}
 	if parseErr != nil {
-		return nil, meta, parseErr
+		return nil, meta, false, parseErr
 	}
 	if err := checkAnimapCounts(index, j.minRows); err != nil {
-		return nil, meta, err
+		return nil, meta, false, err
 	}
 	meta.SHA256, meta.GeneratedAt = want, index.generatedAt
-	if dir != "" {
-		if err := tmp.Close(); err == nil {
-			if os.Rename(tmp.Name(), filepath.Join(dir, animapFile)) == nil {
-				keep = true
-			}
-		}
-	}
-	return index, meta, nil
+	return index, meta, tmp.replace() == nil, nil
 }
 
 func checkAnimapCounts(index *animapIndex, minimum int) error {

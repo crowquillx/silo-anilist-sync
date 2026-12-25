@@ -709,7 +709,8 @@ func TestLeftoverTemporaryFilesAreRemoved(t *testing.T) {
 	old := time.Now().Add(-staleTemporary - time.Minute)
 	for name, stays := range map[string]bool{
 		"anibridge.json-1.tmp": false, "anibridge.json.meta-2.tmp": false, "anime-list.xml-3.tmp": false,
-		"animap-4.json.tmp": true, "other.tmp": true, "anibridge.json-5.txt": true,
+		"animap.json-4.tmp": false, "animap.meta.json-5.tmp": false, "animap-6.json.tmp": false, "animap-meta-7.tmp": false,
+		"other.tmp": true, "anibridge.json-5.txt": true,
 		"anibridge.json-new.tmp": true, // still being written, by a process that is being replaced
 	} {
 		path := filepath.Join(dir, name)
@@ -728,7 +729,8 @@ func TestLeftoverTemporaryFilesAreRemoved(t *testing.T) {
 		}()
 	}
 	client := host.client(dir, fileTestStart)
-	client.LoadSaved()
+	client.ConfigureAnimap("https://animap.invalid/animap.json", dir)
+	movieTarget(t, client) // waits for the read of animap's saved copy too
 	waitForRefresh(client)
 }
 
