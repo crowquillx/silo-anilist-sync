@@ -11,6 +11,9 @@ import (
 // that can stand in for the profile's own reads.
 var errListingUnavailable = &Error{Permanent, "Silo does not offer its episode listing to this API key"}
 
+// errLibraryOff keeps a profile from losing the series Silo still shows it.
+var errLibraryOff = &Error{Permanent, "Silo's episode listing leaves out a library that is turned off"}
+
 var errListingUnreadable = &Error{Permanent, "Silo returned an unexpected episode listing"}
 
 // EpisodeListing reads Silo's administrator catalog listing: every episode of
@@ -112,8 +115,11 @@ func (c *Client) EpisodeListing(ctx context.Context) (*EpisodeListing, error) {
 		return nil, errListingUnreadable
 	}
 	for _, library := range all.Items {
-		if library.Enabled == nil || !*library.Enabled {
-			return nil, errListingUnavailable
+		if library.Enabled == nil {
+			return nil, errListingUnreadable
+		}
+		if !*library.Enabled {
+			return nil, errLibraryOff
 		}
 	}
 	// This answer has the account's, the profile's and any policy's library

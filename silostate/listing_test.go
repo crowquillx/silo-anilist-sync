@@ -26,7 +26,7 @@ func TestListedFileNames(t *testing.T) {
 }
 
 // listingServer answers as Silo does for an administrator whose profile "p"
-// browses library 1 of 2.
+// browses library 1 of 2. A page under an endpoint's path replaces its answer.
 func listingServer(t *testing.T, pages map[string]string) *Client {
 	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -38,6 +38,9 @@ func listingServer(t *testing.T, pages map[string]string) *Client {
 			"/api/v2/admin/users/7/profiles/p/libraries": `{"items":[{"id":"1"}]}`,
 			"/api/v2/admin/catalog/items":                pages[r.URL.Query().Get("cursor")],
 			"/api/v2/profiles":                           `{"items":[{"id":"main","is_primary":true},{"id":"p"}]}`,
+		}
+		if answer, ok := pages[r.URL.Path]; ok {
+			answers[r.URL.Path] = answer
 		}
 		if r.URL.Path == "/api/v2/profiles" {
 			profile = "p"
@@ -87,5 +90,14 @@ func TestEpisodeListing(t *testing.T) {
 	var siloErr *Error
 	if err := listing.Each(context.Background(), 1, add); !errors.As(err, &siloErr) || !strings.Contains(err.Error(), "too long") {
 		t.Errorf("one page allowed: %v", err)
+	}
+}
+
+func TestEpisodeListingSaysALibraryIsOff(t *testing.T) {
+	client := listingServer(t, map[string]string{
+		"/api/v2/libraries": `{"items":[{"id":"1","enabled":true},{"id":"2","enabled":false}]}`,
+	})
+	if _, err := client.EpisodeListing(context.Background()); err == nil || !strings.Contains(err.Error(), "turned off") {
+		t.Errorf("a library that is turned off: %v", err)
 	}
 }
