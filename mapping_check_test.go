@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -309,27 +312,30 @@ func TestShokoEpisodeWaitsForTheCheckBeforeARM(t *testing.T) {
 		"not in the new file":       {"", mappingsBefore, "applied", "77:CURRENT/3"},
 		"host down":                 {"refusing", mappingsAfter, "retry", ""},
 	} {
-		dir := t.TempDir()
-		synctest.Test(t, func(t *testing.T) {
-			host := oldCopy(t, dir, 10*time.Hour)
-			host.state, host.body, host.arm = tc.state, tc.body, `{"anidb":7,"anilist":77}`
-			srv, fake := host.start(t, dir)
-			auth := authContext("7")
-			auth.CapabilityId = siloVerifiedCapability
-			srv.shokoItemCache().put(siloConnectionKey(siloConfig(auth))+"\x00item", shokoEpisode{anime: "7", season: 1, number: 3, placed: true})
-			event := episodeEvent("a", 3)
-			event.Media.MediaItemId = "item"
-			ctx, cancel := context.WithTimeout(context.Background(), siloCall)
-			defer cancel()
-			response, err := srv.ApplyEvents(ctx, &pluginv1.WatchSyncApplyEventsRequest{Context: auth, Events: []*pluginv1.WatchSyncEvent{event}})
-			if err != nil || len(response.GetResults()) != 1 {
-				t.Fatalf("response = %v, %v", response, err)
-			}
-			status := map[string]pluginv1.WatchSyncApplyStatus{"applied": statusApplied, "retry": statusRetry}[tc.want]
-			if got := fake.state(); response.GetResults()[0].GetStatus() != status || !strings.HasPrefix(got, tc.list) || (got == "") != (tc.list == "") {
-				t.Errorf("%s: %v, list %q", name, response, got)
-			}
-		})
+		for _, animap := range []string{"", mapping.DefaultAnimapURL} { // off, or on and never loaded
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				host := oldCopy(t, dir, 10*time.Hour)
+				host.state, host.body, host.arm = tc.state, tc.body, `{"anidb":7,"anilist":77}`
+				srv, fake := host.start(t, dir)
+				srv.mappings.ConfigureAnimap(animap, dir)
+				auth := authContext("7")
+				auth.CapabilityId = siloVerifiedCapability
+				srv.shokoItemCache().put(siloConnectionKey(siloConfig(auth))+"\x00item", shokoEpisode{anime: "7", season: 1, number: 3, placed: true})
+				event := episodeEvent("a", 3)
+				event.Media.MediaItemId = "item"
+				ctx, cancel := context.WithTimeout(context.Background(), siloCall)
+				defer cancel()
+				response, err := srv.ApplyEvents(ctx, &pluginv1.WatchSyncApplyEventsRequest{Context: auth, Events: []*pluginv1.WatchSyncEvent{event}})
+				if err != nil || len(response.GetResults()) != 1 {
+					t.Fatalf("response = %v, %v", response, err)
+				}
+				status := map[string]pluginv1.WatchSyncApplyStatus{"applied": statusApplied, "retry": statusRetry}[tc.want]
+				if got := fake.state(); response.GetResults()[0].GetStatus() != status || !strings.HasPrefix(got, tc.list) || (got == "") != (tc.list == "") {
+					t.Errorf("%s, animap %q: %v, list %q", name, animap, response, got)
+				}
+			})
+		}
 	}
 }
 
@@ -438,6 +444,63 @@ func TestImportDuringAnOutageKeepsTheCursor(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A play only the new file maps is found while animap, too, has never loaded.
+func TestUnmappedPlayIsCheckedForWithoutAnimap(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		host := oldCopy(t, dir, 10*time.Hour)
+		srv, _ := host.start(t, dir)
+		srv.mappings.ConfigureAnimap(mapping.DefaultAnimapURL, dir)
+		srv.mappings.LoadSaved()
+		synctest.Wait()
+		host.body = strings.Replace(mappingsAfter, "900", "9001", 1) // published after the start
+		time.Sleep(time.Hour)
+		if got := answers(t, srv, moviePlay("9001"), moviePlay(mappedFilm)); !slices.Equal(got, []string{"applied", "applied"}) {
+			t.Fatalf("answers = %v", got)
+		}
+	})
+}
+
+// While animap is on but has never loaded, every sync imports what the other
+// files place, and Silo's cursor and a requested rescan stay open for the
+// entries only animap places.
+func TestImportBeforeAnimapsFirstLoadKeepsTheCursor(t *testing.T) {
+	onlyAnimap := anilist.ListEntry{ID: 3, MediaID: 77, Status: "CURRENT", Progress: 1, UpdatedAt: 1000}
+	onlyAnimap.Media.ID, onlyAnimap.Media.Format = 77, "TV"
+	entries := append(watchedList(t), onlyAnimap)
+	for _, cursor := range []string{"", "inc:500"} {
+		dir := t.TempDir()
+		synctest.Test(t, func(t *testing.T) {
+			host := oldCopy(t, dir, 10*time.Hour)
+			srv, _ := host.start(t, dir)
+			srv.mappings.ConfigureAnimap(mapping.DefaultAnimapURL, dir)
+			srv.status.requestRescan(context.Background())
+			for hour := range 3 {
+				items, next, last := importAll(t, srv, entries, cursor)
+				if items != 5 || last.GetFault() != nil || next != cursor || !strings.Contains(strings.Join(last.GetWarnings(), " "), "animap mappings are not loaded") || !srv.status.fullScanDue(context.Background(), 7, false) {
+					t.Fatalf("hour %d: %d items, cursor %q, last page %v", hour, items, next, last)
+				}
+				time.Sleep(time.Hour)
+			}
+			synctest.Wait()
+			body := `{"version":2,"generated_at":"2026-12-07T09:10:22Z","sources":{},"attribution":{"license":"ODbL-1.0"},"anime":[` +
+				`{"anidb_id":70,"tvdb_id":700,"last":{"regular":12},"episodes":[{"kind":"regular","start":1,"end":1,"tvdb":[{"season":1,"episode":1,"episode_ids":[7001]}]}]}],` +
+				`"entries":[{"anilist_id":77,"ids":{"anidb":[70]},"parts":[{"anidb_id":70,"kind":"regular"}]}]}`
+			for name, data := range map[string]string{"animap.json": body, "animap.meta.json": fmt.Sprintf(`{"tag":"v2026.12.07","sha256":"%x"}`, sha256.Sum256([]byte(body)))} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			srv, _ = host.start(t, dir)
+			srv.mappings.ConfigureAnimap(mapping.DefaultAnimapURL, dir)
+			items, next, last := importAll(t, srv, entries, cursor)
+			if items != 6 || last.GetFault() != nil || next == cursor {
+				t.Fatalf("once animap loaded: %d items, cursor %q, last page %v", items, next, last)
+			}
+		})
 	}
 }
 

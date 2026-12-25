@@ -166,7 +166,9 @@ func TestCheckStartsBeforeTheOtherPlaysAreWritten(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), siloCall)
 			defer cancel()
 			done := make(chan *pluginv1.WatchSyncApplyEventsResponse)
-			go func() { done <- applyBatch(t, srv, ctx, moviePlay(newFilm), moviePlay(mappedFilm), showEvent("show", 100, 1)) }()
+			go func() {
+				done <- applyBatch(t, srv, ctx, moviePlay(newFilm), moviePlay(mappedFilm), showEvent("show", 100, 1))
+			}()
 			time.Sleep(time.Second)
 			synctest.Wait()
 			host.mu.Lock()
