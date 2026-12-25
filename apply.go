@@ -74,9 +74,15 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 	s.pending.add(ctx, verifiedKeys)
 	var dataset mapping.Catalog
 	var client *anilist.Client
+	deferred := false
 	if needsMapping {
-		var err error
 		client = anilist.NewClient(auth.GetCredentials().GetAccessToken(), s.anilistHTTP)
+		// Without time for one export, all of them are deferred below, so
+		// the mappings are not read.
+		deferred = deadlineTooClose(ctx, client, requestsPerEvent)
+	}
+	if needsMapping && !deferred {
+		var err error
 		loadStart := time.Now()
 		dataset, err = mappingsInTime(ctx, client, s.mappings.Dataset)
 		resolveUntil = resolveUntil.Add(time.Since(loadStart))
@@ -95,7 +101,6 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 	// for a check of the files, after the other events are written.
 	var unmapped []int
 	reachesAniList := make([]bool, len(events))
-	deferred := false
 	for i, event := range events {
 		if results[i] == nil {
 			reachesAniList[i] = needsAniList(event, behaviors[i], verified[i])
