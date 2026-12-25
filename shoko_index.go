@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -563,25 +562,4 @@ func shokoIndexFault(err error) *pluginv1.WatchSyncFault {
 		}
 	}
 	return siloVerificationFault(err)
-}
-
-// shokoEpisodeState is the remote state of one VFS episode an AniList entry
-// covers. It names the episode only by the episode's own external IDs and has
-// no episode number, so Silo matches that episode or nothing: it cannot fall
-// back to the show's IDs and the group's season numbering.
-func shokoEpisodeState(entryID int, title string, source shokoAniDBKey, episode *shokoIndexedEpisode, watched *pluginv1.WatchSyncRemoteWatchedState) *pluginv1.WatchSyncRemoteState {
-	ids := make(map[string]string, len(episode.ids))
-	for provider, id := range episode.ids {
-		ids[provider] = id
-	}
-	return &pluginv1.WatchSyncRemoteState{
-		ProviderItemKey: "anilist:" + strconv.Itoa(entryID) + ":anidb:" + source.anime + ":" + strings.ToLower(source.scope) + strconv.Itoa(source.number),
-		Watched:         watched,
-		Media: &pluginv1.WatchSyncMedia{
-			MediaType:   pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE,
-			Title:       title,
-			SeriesTitle: title,
-			ExternalIds: ids,
-		},
-	}
 }
