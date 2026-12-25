@@ -34,8 +34,10 @@ const (
 type mappingHost struct {
 	mu   sync.Mutex
 	body string
-	arm  string        // ARM's answer, "null" when empty
-	wait time.Duration // before each answer
+	arm  string // ARM's answer, "null" when empty
+	// armWait is before each of ARM's answers, wait before the others.
+	armWait, wait time.Duration
+	lists         string // Anime-Lists' rows
 	// state is "" while the host is up, or "refusing", "silent" or "dropped".
 	state    string
 	requests int
@@ -43,7 +45,7 @@ type mappingHost struct {
 
 func (h *mappingHost) RoundTrip(req *http.Request) (*http.Response, error) {
 	h.mu.Lock()
-	body, arm, wait, state := h.body, h.arm, h.wait, h.state
+	body, arm, armWait, lists, wait, state := h.body, h.arm, h.armWait, h.lists, h.wait, h.state
 	file := req.URL.String() == mapping.DefaultURL || req.URL.String() == mapping.DefaultAnimeListsURL
 	if file {
 		h.requests++
@@ -51,12 +53,12 @@ func (h *mappingHost) RoundTrip(req *http.Request) (*http.Response, error) {
 	h.mu.Unlock()
 	switch {
 	case !file:
-		body, state, wait = arm, "", 0
+		body, state, wait = arm, "", armWait
 		if body == "" {
 			body = "null" // for an anime ARM does not know
 		}
 	case req.URL.String() == mapping.DefaultAnimeListsURL:
-		body = `<anime-list/>`
+		body = "<anime-list>" + lists + "</anime-list>"
 	}
 	if state == "refusing" {
 		return nil, errors.New("connection refused")

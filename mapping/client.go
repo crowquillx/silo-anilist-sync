@@ -21,6 +21,7 @@ type Catalog struct {
 	AniBridge    *Dataset
 	AnimeLists   AnimeListsDataset
 	animap       *animapIndex
+	animapErr    error
 	arm          *ARMClient
 	aniBridgeErr error
 	animeListErr error
@@ -40,9 +41,14 @@ func (c Catalog) Unconfirmed() error {
 	return c.animeListOld
 }
 
-// ReverseUnconfirmed is Unconfirmed for imports, which Anime-Lists is not
-// used for.
-func (c Catalog) ReverseUnconfirmed() error { return c.aniBridgeOld }
+// ReverseUnconfirmed is Unconfirmed for imports. They do not use Anime-Lists,
+// but lose the entries only animap places when it has never loaded.
+func (c Catalog) ReverseUnconfirmed() error {
+	if c.aniBridgeOld != nil {
+		return c.aniBridgeOld
+	}
+	return c.AnimapUnavailable()
+}
 
 // WithoutARM is the catalog without the ARM fallback.
 func (c Catalog) WithoutARM() Catalog {
@@ -145,6 +151,11 @@ func (c Catalog) ResolveAnimap(provider, id string, season, episode int) ([]Targ
 	}
 	return targets, len(targets) > 0
 }
+
+// AnimapUnavailable returns a temporary error while animap is on but has never
+// loaded. The other sources answer meanwhile, but what none of them places may
+// be in animap, so it must not be given up on yet.
+func (c Catalog) AnimapUnavailable() error { return c.animapErr }
 
 // ReverseUnavailable returns a temporary error when the AniBridge dataset
 // has not loaded. animap covers only part of AniList, so imports wait for
@@ -443,7 +454,7 @@ func (c *Client) clock() time.Time {
 // catalog builds the catalog from what is loaded. A dataset that never
 // loaded contributes a temporary error, so events wait for it rather than
 // being rejected for a mapping that may exist. animap is optional: without
-// it every lookup goes to the fallbacks. now is when the request began.
+// it every lookup goes to the fallbacks. See AnimapUnavailable. now is when the request began.
 func (c *Client) catalog(now time.Time) (Catalog, error) {
 	var aniBridgeErr, animeListErr error
 	if c.dataset == nil {
@@ -453,14 +464,18 @@ func (c *Client) catalog(now time.Time) (Catalog, error) {
 		animeListErr = &TemporaryError{Err: errOrUnavailable(c.animeList.lastErr, "Anime-Lists mappings are not loaded")}
 	}
 	var animap *animapIndex
+	var animapErr error
 	if c.animapURL != "" {
 		animap = c.animap
+		if animap == nil {
+			animapErr = &TemporaryError{Err: errOrUnavailable(c.animapState.lastErr, "animap mappings are not loaded")}
+		}
 	}
 	if c.dataset == nil && c.animeLists == nil && animap == nil {
 		return Catalog{}, aniBridgeErr
 	}
 	return Catalog{
-		AniBridge: c.dataset, AnimeLists: c.animeLists, animap: animap, arm: c.arm,
+		AniBridge: c.dataset, AnimeLists: c.animeLists, animap: animap, animapErr: animapErr, arm: c.arm,
 		aniBridgeErr: aniBridgeErr, animeListErr: animeListErr,
 		aniBridgeOld: c.aniBridge.unconfirmed(now), animeListOld: c.animeList.unconfirmed(now),
 	}, nil

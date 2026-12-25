@@ -576,7 +576,7 @@ func TestCheckedConfirmsACopyThatIsNotDue(t *testing.T) {
 }
 
 // A failed or unfinished check never confirms the copy, however often it is
-// repeated, and the host is asked at most once a minute.
+// repeated, and the host is asked only when the source's backoff has passed.
 func TestFailedCheckDoesNotConfirmTheCopy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, host := slowClient(t, 25*time.Hour)
@@ -588,7 +588,7 @@ func TestFailedCheckDoesNotConfirmTheCopy(t *testing.T) {
 		if err != nil || !errors.As(catalog.Unconfirmed(), &temporary) || !strings.Contains(temporary.Error(), "not checked for yet") {
 			t.Fatalf("while the check runs: %v, %v", catalog.Unconfirmed(), err)
 		}
-		for try := range 50 {
+		for try := range 540 { // three hours
 			catalog, err := client.Checked(context.Background())
 			if err != nil || !errors.As(catalog.Unconfirmed(), &temporary) || !strings.Contains(temporary.Error(), "sent nothing") {
 				t.Fatalf("try %d: %v, %v", try, catalog.Unconfirmed(), err)
@@ -598,12 +598,12 @@ func TestFailedCheckDoesNotConfirmTheCopy(t *testing.T) {
 			}
 			time.Sleep(20 * time.Second)
 		}
-		// Each of these tries waits up to 30 seconds, then a minute passes.
-		if host.requests > 50/3+2 {
-			t.Fatalf("requests = %d for 50 tries", host.requests)
+		// The waits are 2, 4, 8, 16 and 32 minutes, then an hour each.
+		if host.requests != 7 {
+			t.Fatalf("requests = %d in three hours", host.requests)
 		}
 		host.wait = 0
-		time.Sleep(confirmedFor)
+		time.Sleep(retryBackoffMax)
 		if catalog, _ := client.Checked(context.Background()); catalog.Unconfirmed() != nil {
 			t.Fatalf("host back: %v", catalog.Unconfirmed())
 		}
@@ -876,4 +876,60 @@ func TestSlowDownloadDoesNotOutdateTheOtherCheck(t *testing.T) {
 			t.Fatalf("unconfirmed = %v, %v after %d requests", catalog.Unconfirmed(), err, host.requests)
 		}
 	})
+}
+
+// A file the parser refuses, such as one with too few rows, never replaces the
+// good copy, neither in memory nor on disk.
+func TestRefusedFileKeepsTheSavedCopy(t *testing.T) {
+	host := newFileHost(t)
+	dir := savedDir(t, host)
+	files := func() string {
+		var all []byte
+		for _, name := range []string{"anibridge.json", "anibridge.json.meta"} {
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			all = append(all, data...)
+		}
+		return string(all)
+	}
+	before := files()
+	host.set(bridgeNew, nil)
+	client := host.client(dir, fileTestStart.Add(25*time.Hour))
+	read := client.aniBridge.parse
+	client.aniBridge.parse = func(r io.Reader) (func() int, error) {
+		install, err := read(r)
+		if err == nil && host.plain.Load()+host.requests.Load() > 0 {
+			return nil, errors.New("too few rows")
+		}
+		return install, err
+	}
+	if got := movieTarget(t, client); got != 2 {
+		t.Fatalf("target = %d, want the good copy's", got)
+	}
+	waitForRefresh(client)
+	if status := client.Status()[0]; status.LastError != "too few rows" || status.RetryAt.IsZero() {
+		t.Fatalf("status = %+v", status)
+	}
+	if files() != before {
+		t.Fatal("the refused file replaced the saved copy")
+	}
+}
+
+// A copy unchecked for over a week waits for the whole check, a younger one
+// only for answerWait.
+func TestOnlyAVeryOldCopyWaitsForASlowHost(t *testing.T) {
+	for age, want := range map[time.Duration]time.Duration{6 * 24 * time.Hour: answerWait, 8 * 24 * time.Hour: 20 * time.Second} {
+		synctest.Test(t, func(t *testing.T) {
+			client, host := slowClient(t, age)
+			host.wait = 20 * time.Second
+			started := time.Now()
+			movieTarget(t, client)
+			if waited := time.Since(started); waited != want {
+				t.Errorf("a copy checked %s ago waited %s, want %s", age, waited, want)
+			}
+			waitForRefresh(client)
+		})
+	}
 }

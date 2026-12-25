@@ -108,17 +108,29 @@ func (c *Client) LoadSaved() {
 
 // Checked returns the mapping catalog after a check of both files, for a
 // request that would otherwise give up on something the held copies lack. A
-// check a few minutes old is good enough, also a failed one. The catalog's
-// Unconfirmed tells whether the check succeeded in the time ctx allows.
+// check less than confirmedFor ago is good enough, and after a failed one the
+// host is left alone until its backoff passes. The catalog's Unconfirmed tells
+// whether the check succeeded in the time ctx allows.
 func (c *Client) Checked(ctx context.Context) (Catalog, error) {
+	return c.StartCheck()(ctx)
+}
+
+// StartCheck starts what Checked does and returns what waits for it. However
+// much later that is called, it does not need a second check.
+func (c *Client) StartCheck() (checked func(context.Context) (Catalog, error)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.clock()
-	c.await(ctx, func() bool {
-		wait := c.startDue(now, true)
-		return wait || c.aniBridge.running || c.animeList.running
-	})
-	return c.catalog(now)
+	c.startDue(now, true)
+	return func(ctx context.Context) (Catalog, error) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.await(ctx, func() bool {
+			wait := c.startDue(now, true)
+			return wait || c.aniBridge.running || c.animeList.running
+		})
+		return c.catalog(now)
+	}
 }
 
 // await waits, up to replyMargin before ctx's deadline, until wait returns
@@ -145,9 +157,10 @@ func (c *Client) await(ctx context.Context, wait func() bool) {
 // startDue starts what is due and reports whether a request should wait for
 // a step to end and ask again, rather than use the held copies. The read of
 // animap's saved copy is started and waited for with them. confirm also
-// checks a copy that is not due but was last checked, or failed to be, more
-// than confirmedFor ago. Only the requests that need that wait for it. now is
-// when the request began, so it never waits for a second check of a file.
+// checks a copy that is not due but was last checked more than confirmedFor
+// ago, unless its last check failed and must not be repeated yet. Only the
+// requests that need that wait for it. now is when the request began, so it
+// never waits for a second check of a file.
 func (c *Client) startDue(now time.Time, confirm bool) (wait bool) {
 	wait = c.startAnimapLoad()
 	for _, source := range []*fileSource{&c.aniBridge, &c.animeList} {
@@ -161,7 +174,7 @@ func (c *Client) startDue(now time.Time, confirm bool) (wait bool) {
 		case !source.diskTried && c.stateDir != "":
 			source.running = true
 			go c.load(source, url, c.stateDir)
-		case due || confirm && now.Sub(source.loadedAt) >= confirmedFor && now.Sub(source.lastErrAt) >= confirmedFor:
+		case due || confirm && now.Sub(source.loadedAt) >= confirmedFor && !now.Before(source.retryAt):
 			source.running, source.awaited = true, due
 			// A held copy that never reached the disk is downloaded again
 			// once a day, so that saving it is tried again.

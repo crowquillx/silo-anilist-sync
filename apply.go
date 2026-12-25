@@ -100,27 +100,29 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 	// newer files may. Silo never sends a rejected play again, so these wait
 	// for a check of the files, after the other events are written.
 	var unmapped []int
+	var checked func(context.Context) (mapping.Catalog, error)
 	reachesAniList := make([]bool, len(events))
 	for i, event := range events {
 		if results[i] == nil {
 			reachesAniList[i] = needsAniList(event, behaviors[i], verified[i])
-			// Silo gives each call a deadline. Events that may not finish in
-			// time are handed back as rate limited, so Silo sends them again
-			// shortly without counting them as failures.
-			deferred = deferred || (reachesAniList[i] && (deadlineTooClose(ctx, client, requestsPerEvent) || time.Now().After(resolveUntil)))
-			if deferred && reachesAniList[i] {
-				results[i] = deferredResult(event.GetEventId())
+			unplaced := false
+			plan := func(ctx context.Context) {
+				planned[i], results[i], unplaced = planHeld(ctx, dataset, event, behaviors[i], verified[i], shoko)
+			}
+			if !reachesAniList[i] {
+				plan(ctx)
+			} else if deferred = deferred || !resolveInTime(ctx, client, resolveUntil, plan); deferred {
+				planned[i], results[i] = nil, deferredResult(event.GetEventId())
 				continue
 			}
-			if reachesAniList[i] && dataset.Unconfirmed() != nil {
-				// ARM names an anime's AniList entry but not the episode in
-				// it, which newer files may, so it does not count as placing.
-				if _, result := planEvent(ctx, dataset.WithoutARM(), event, behaviors[i], verified[i], shoko); isRejected(result) {
-					unmapped = append(unmapped, i)
-					continue
+			if unplaced {
+				if len(unmapped) == 0 {
+					checked = s.mappings.StartCheck() // runs while the others are written
 				}
+				unmapped = append(unmapped, i)
+				continue
 			}
-			if planned[i], results[i] = planEvent(ctx, dataset, event, behaviors[i], verified[i], shoko); planned[i] != nil {
+			if planned[i] != nil {
 				batch.exports = append(batch.exports, planned[i])
 			}
 		}
@@ -130,12 +132,28 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 	}
 	batchFault := batch.apply(ctx)
 	if batchFault == nil && len(unmapped) > 0 {
-		dataset, err := mappingsInTime(ctx, client, s.mappings.Checked)
-		if err == nil {
-			err = dataset.Unconfirmed()
+		// Without time for one export, all of them are deferred.
+		deferred = deadlineTooClose(ctx, client, requestsPerEvent)
+		if !deferred {
+			if newer, err := mappingsInTime(ctx, client, checked); err == nil {
+				dataset = newer
+			}
 		}
+		// ARM and Silo are asked again here, so this has a limit of its own.
+		resolveUntil = time.Now().Add(resolveTime)
+		shoko = s.exportShokoLookup(auth, resolveUntil)
 		for _, i := range unmapped {
-			planned[i], results[i] = s.planUnmapped(ctx, client, dataset, err, events[i], behaviors[i], verified[i], shoko)
+			unplaced := false
+			deferred = deferred || !resolveInTime(ctx, client, resolveUntil, func(ctx context.Context) {
+				planned[i], results[i], unplaced = planHeld(ctx, dataset, events[i], behaviors[i], verified[i], shoko)
+			})
+			if deferred {
+				planned[i], results[i] = nil, deferredResult(events[i].GetEventId())
+			} else if unplaced {
+				// The check failed. Silo counts this as one of its five
+				// attempts, without holding back the connection.
+				results[i] = applyErrorResult(events[i].GetEventId(), dataset.Unconfirmed())
+			}
 			if planned[i] != nil {
 				late.exports = append(late.exports, planned[i])
 			}
@@ -215,37 +233,68 @@ func (s *server) notePendingCompletions(ctx context.Context, userID int, events 
 	return keys, behaviors
 }
 
+// inTime ends ctx early enough for one export before the call's deadline.
+func inTime(ctx context.Context, client *anilist.Client) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok {
+		return context.WithDeadline(ctx, deadline.Add(-timeNeeded(client, requestsPerEvent)))
+	}
+	return context.WithCancel(ctx)
+}
+
 // mappingsInTime reads the mappings, which may wait for a download, leaving
 // time for one export before the call's deadline.
 func mappingsInTime(ctx context.Context, client *anilist.Client, read func(context.Context) (mapping.Catalog, error)) (mapping.Catalog, error) {
-	if deadline, ok := ctx.Deadline(); ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-timeNeeded(client, requestsPerEvent)))
-		defer cancel()
-	}
+	ctx, cancel := inTime(ctx, client)
+	defer cancel()
 	return read(ctx)
 }
 
-// errNoTimeLeft hands back an event whose mapping arrived too late in the call.
-var errNoTimeLeft = &mapping.TemporaryError{Err: errors.New("newer mappings arrived too late in this call; the next sync sends it")}
+// resolveInTime runs plan, which may ask ARM and Silo, and reports whether it
+// was done in time. A service that hangs must not use up the call: once it is
+// past until, or too late for another export, the events left are deferred.
+// Silo gives each call a deadline, and one that misses it records nothing.
+// Deferred events are handed back as rate limited, so Silo sends them again
+// shortly without counting them as failures.
+func resolveInTime(ctx context.Context, client *anilist.Client, until time.Time, plan func(context.Context)) bool {
+	if deadlineTooClose(ctx, client, requestsPerEvent) || time.Now().After(until) {
+		return false
+	}
+	ctx, cancel := inTime(ctx, client)
+	defer cancel()
+	plan(ctx)
+	return ctx.Err() == nil
+}
 
-// planUnmapped plans an event the held files did not place, after a check of
-// them. unconfirmed is set when that check did not succeed, and then the event
-// is not rejected but handed back with a temporary fault, which Silo counts as
-// one of its five attempts and which does not hold back the connection.
-func (s *server) planUnmapped(ctx context.Context, client *anilist.Client, dataset mapping.Catalog, unconfirmed error, event *pluginv1.WatchSyncEvent, behavior watchBehavior, siloPlayed bool, shoko shokoLookup) (*plannedExport, *pluginv1.WatchSyncApplyResult) {
-	files := dataset
-	if unconfirmed != nil {
-		files = dataset.WithoutARM()
+// planHeld plans an event with the held mapping files. unplaced is set instead
+// when they do not place it but newer files may.
+func planHeld(ctx context.Context, dataset mapping.Catalog, event *pluginv1.WatchSyncEvent, behavior watchBehavior, siloPlayed bool, shoko shokoLookup) (planned *plannedExport, result *pluginv1.WatchSyncApplyResult, unplaced bool) {
+	if needsAniList(event, behavior, siloPlayed) && dataset.Unconfirmed() != nil {
+		siloFailed := false
+		noted := shoko
+		if shoko != nil {
+			noted = func(ctx context.Context, mediaItemID string) (shokoEpisode, error) {
+				episode, err := shoko(ctx, mediaItemID)
+				siloFailed = err != nil
+				return episode, err
+			}
+		}
+		// ARM names an anime's AniList entry but not the episode in it, which
+		// newer files may, so it does not count as placing.
+		planned, result = planEvent(ctx, dataset.WithoutARM(), event, behavior, siloPlayed, noted)
+		if siloFailed {
+			return planned, result, false // no mapping helps, and a hanging Silo is not asked twice
+		}
+		// Without AniBridge's file there is nothing to be newer than, and ARM
+		// answers as well as it can.
+		if planned == nil && (isRejected(result) || dataset.AniBridge != nil) {
+			return nil, nil, true
+		}
 	}
-	planned, result := planEvent(ctx, files, event, behavior, siloPlayed, shoko)
-	if isRejected(result) && unconfirmed != nil {
-		return nil, applyErrorResult(event.GetEventId(), unconfirmed)
+	planned, result = planEvent(ctx, dataset, event, behavior, siloPlayed, shoko)
+	if isRejected(result) && dataset.Unconfirmed() != nil {
+		return nil, nil, true
 	}
-	if planned != nil && deadlineTooClose(ctx, client, requestsPerEvent) {
-		return nil, applyErrorResult(event.GetEventId(), errNoTimeLeft)
-	}
-	return planned, result
+	return planned, result, false
 }
 
 func isRejected(result *pluginv1.WatchSyncApplyResult) bool {
