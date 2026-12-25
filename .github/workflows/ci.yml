@@ -14,15 +14,42 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
+        id: go
         with:
           go-version: "1.26"
-          cache: true
-      - run: go test ./...
+          # setup-go shares one cache between every job of every workflow and
+          # keeps the first one saved, which lacks what the other jobs compile.
+          cache: false
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-test-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+      - run: go test -count=1 ./...
         env:
           CGO_ENABLED: "0"
       - run: go vet ./...
         env:
           CGO_ENABLED: "0"
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        id: go
+        with:
+          go-version: "1.26"
+          # setup-go shares one cache between every job of every workflow and
+          # keeps the first one saved, which lacks what the other jobs compile.
+          cache: false
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
       - name: Validate embedded manifest
         run: |
           go run . manifest > /tmp/manifest.json
