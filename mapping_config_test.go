@@ -1,8 +1,13 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -60,5 +65,64 @@ func TestMappingPageRowShowsAnimapRelease(t *testing.T) {
 	}, now, &notices)
 	if !row.Warn || !strings.Contains(row.Problem, "HTTP 503") || len(notices) != 1 || !strings.Contains(notices[0].Text, "AniBridge, Anime-Lists and ARM") {
 		t.Fatalf("failed row = %+v, notices = %v", row, notices)
+	}
+}
+
+// transportFunc answers a mapping client's requests.
+type transportFunc func(*http.Request) (*http.Response, error)
+
+func (f transportFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// Without settings from Silo the animap check starts after 30 seconds and
+// then runs hourly. Settings that arrive later do not start it a second time.
+func TestAnimapCheckStartsWithoutConfigure(t *testing.T) {
+	t.Setenv("SILO_PLUGIN_CACHE_DIR", t.TempDir())
+	for _, configureLate := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			var asked []time.Duration
+			start := time.Now()
+			srv := &server{mappings: mapping.NewClient(&http.Client{Transport: transportFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() == mapping.DefaultAnimapURL {
+					asked = append(asked, time.Since(start))
+				}
+				return nil, errors.New("connection refused")
+			})})}
+			srv.mappings.ConfigureAnimap(mapping.DefaultAnimapURL, "")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go srv.startAnimapWithoutConfigure(ctx)
+			time.Sleep(time.Minute)
+			if configureLate {
+				if err := srv.configureMappings(context.Background(), nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			time.Sleep(2 * time.Hour)
+			synctest.Wait() // lets the race detector see that the checks are over
+			want := []time.Duration{animapConfigureWait, animapConfigureWait + time.Hour, animapConfigureWait + 2*time.Hour}
+			if !slices.Equal(asked, want) {
+				t.Errorf("configured late = %v: animap checked after %v, want %v", configureLate, asked, want)
+			}
+		})
+	}
+}
+
+// The animap check outlives the call that brings the settings.
+func TestAnimapCheckDoesNotEndWithConfigure(t *testing.T) {
+	t.Setenv("SILO_PLUGIN_CACHE_DIR", t.TempDir())
+	asked := make(chan error, 1)
+	srv := &server{mappings: mapping.NewClient(&http.Client{Transport: transportFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == mapping.DefaultAnimapURL {
+			asked <- req.Context().Err()
+		}
+		return nil, errors.New("connection refused")
+	})})}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := srv.configureMappings(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-asked; err != nil {
+		t.Fatalf("the check ran under the call's context: %v", err)
 	}
 }

@@ -323,7 +323,7 @@ func TestAnimapSyncChecksTagVerifiesAndPersists(t *testing.T) {
 	if !strings.Contains(status.LastError, "checksum") || status.Release != "v2026.12.07" {
 		t.Fatalf("status after bad checksum = %+v", status)
 	}
-	catalog, _ := client.catalog()
+	catalog, _ := client.catalog(client.clock())
 	if targets, ok := catalog.ResolveAnimap("tmdb", "777", -1, 1); !ok || targets[0].AniListID != 1002 {
 		t.Fatalf("held copy lost: %v", targets)
 	}
@@ -332,7 +332,7 @@ func TestAnimapSyncChecksTagVerifiesAndPersists(t *testing.T) {
 	server.down.Store(true)
 	restarted := animapTestClient(server, dir, &now)
 	restarted.WarmAnimap(context.Background())
-	catalog, _ = restarted.catalog()
+	catalog, _ = restarted.catalog(restarted.clock())
 	if targets, ok := catalog.ResolveAnimap("tvdb", "500", 1, 1); !ok || !reflect.DeepEqual(targets, []Target{{1000, 1}}) {
 		t.Fatalf("saved copy not used: %v", targets)
 	}

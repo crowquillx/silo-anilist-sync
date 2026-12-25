@@ -32,6 +32,8 @@ animap answers first wherever it can. When it places an episode, that placement 
 
 The plugin checks animap at start-up and then once a day. It first asks which release is the latest and downloads nothing when that is the copy it holds. A new release is checked against its `.sha256` file and the format's rules, saved as the last good copy in `plugin-state/dev.crowquillx.anilist-sync` in Silo's plugin cache directory, and read from there at the next start. A failed check keeps the copy held, and the mappings use the other sources until animap first loads. A play none of them maps is not given up on in that time: Silo sends it again at its next syncs, up to five times. The plugin's **Global Configuration** can turn animap off or point it at a mirror that serves `animap.json` and `animap.json.sha256`.
 
+AniBridge and Anime-Lists are saved in the same directory and checked at start-up and then once a day, which downloads nothing when they have not changed. A start reads all the saved copies, so syncing works soon after it, also while the hosts are down. The first requests wait up to two seconds for the hosts to say whether the copies are current, and for a changed file to download. A play that the copies do not map is not given up on before a check made within the last minute, in the same call and after the other plays are sent. If that check fails, Silo keeps the play and sends it again at its next syncs, up to five times. An import with anything to read waits for the same check. If it fails, or animap has never loaded, the entries that can be placed are imported, and the next import reads all of them again. A failed check is repeated after two minutes, then after longer waits of up to an hour. A copy last checked more than a week ago waits for its check before it is used at all. Until AniBridge has loaded once, syncs that need it wait and are tried again.
+
 ## Shoko VFS libraries
 
 A library built by the [ShokoAnime VFS](https://github.com/crowquillx/silo-shoko-plugin) plugin follows your Shoko groups: each series in a group is one season, numbered in Shoko's order, so its season and episode numbers often differ from TVDB's and TMDB's. Silo can still give those shows TVDB, TMDB and IMDb IDs, and the plain **AniList** connection maps episodes by those IDs and the season and episode number. For a Shoko VFS show that means the wrong AniList entry or progress whenever Shoko's group order differs from TVDB's or TMDB's.
@@ -50,7 +52,7 @@ Administrators find **AniList Sync** in the admin menu. It shows:
 - each connected AniList account, with token expiry, what was last sent and imported, and anything that needs a reconnect,
 - AniList entries no mapping covers, so their history was not imported,
 - recent exports AniList rejected or that will be retried, with the reason,
-- the age of the mapping data and failed downloads, with animap's release, when it was built and when the plugin last checked for a new one,
+- the age of the mapping data, when the plugin last checked for newer files, failed downloads and data unchecked for over a week, with animap's release and when it was built,
 - AniList's request limit and recent throttling.
 
 **Rescan all accounts on their next sync** reads every account's whole list once, for example after mappings improved. The **Full import rescan** setting does the same when turned on.

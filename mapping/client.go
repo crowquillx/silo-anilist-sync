@@ -25,6 +25,35 @@ type Catalog struct {
 	arm          *ARMClient
 	aniBridgeErr error
 	animeListErr error
+	// aniBridgeOld and animeListOld are set while that file is not known to
+	// be current.
+	aniBridgeOld error
+	animeListOld error
+}
+
+// Unconfirmed returns a temporary error unless AniBridge and Anime-Lists were
+// both current minutes before the catalog was made. Until then a newer file
+// may map what the catalog lacks. See Client.Checked.
+func (c Catalog) Unconfirmed() error {
+	if c.aniBridgeOld != nil {
+		return c.aniBridgeOld
+	}
+	return c.animeListOld
+}
+
+// ReverseUnconfirmed is Unconfirmed for imports. They do not use Anime-Lists,
+// but lose the entries only animap places when it has never loaded.
+func (c Catalog) ReverseUnconfirmed() error {
+	if c.aniBridgeOld != nil {
+		return c.aniBridgeOld
+	}
+	return c.AnimapUnavailable()
+}
+
+// WithoutARM is the catalog without the ARM fallback.
+func (c Catalog) WithoutARM() Catalog {
+	c.arm = nil
+	return c
 }
 
 // Reverse resolves completed AniList progress to catalog identities.
@@ -247,10 +276,18 @@ type Client struct {
 
 	mu         sync.RWMutex
 	dataset    *Dataset
-	aniBridge  sourceState
+	aniBridge  fileSource
 	animeLists AnimeListsDataset
-	animeList  sourceState
+	animeList  fileSource
 	arm        *ARMClient
+	// stateDir keeps the last good copy of every dataset; empty keeps them
+	// in memory only.
+	stateDir     string
+	stallTimeout time.Duration
+	answerWait   time.Duration
+	// stepEnded is closed and replaced when a read or download of either
+	// file, or the read of animap's saved copy, ends.
+	stepEnded chan struct{}
 
 	// animap is off until ConfigureAnimap gives it a URL. WarmAnimap
 	// checks it once a day, one check at a time under animapRefresh;
@@ -258,13 +295,15 @@ type Client struct {
 	// when the held copy was read.
 	animapRefresh   sync.Mutex
 	animapURL       string
-	animapDir       string
 	animapMinRows   int
 	animap          *animapIndex
 	animapMeta      animapMeta
 	animapState     sourceState
 	animapLoadedAt  time.Time
 	animapDiskTried bool
+	// animapLoading is set while animap's saved copy is read.
+	animapLoading bool
+	readAnimap    func(dir string) (*animapIndex, animapMeta, error)
 }
 
 // sourceState tracks one downloaded dataset: when it loaded and, after a
@@ -276,6 +315,8 @@ type sourceState struct {
 	lastErr   error
 	lastErrAt time.Time
 	retryAt   time.Time
+	// recheck makes a check due before loadedAt is maxAge ago.
+	recheck bool
 }
 
 const (
@@ -294,7 +335,9 @@ func (s *sourceState) loaded(entries int, now time.Time) {
 	*s = sourceState{loadedAt: now, entries: entries}
 }
 
-// SourceStatus describes one mapping dataset for the status page.
+// SourceStatus describes one mapping dataset for the status page. LoadedAt is
+// when AniBridge or Anime-Lists was downloaded, which a restart keeps, and
+// when animap was read into memory.
 type SourceStatus struct {
 	Name      string
 	LoadedAt  time.Time
@@ -302,11 +345,11 @@ type SourceStatus struct {
 	LastError string
 	ErrorAt   time.Time
 	RetryAt   time.Time
-	// Release, BuiltAt and CheckedAt describe animap: the release tag held,
-	// when that file was built, and the last successful check for a newer
-	// one.
-	Release   string    `json:",omitempty"`
-	BuiltAt   time.Time `json:",omitzero"`
+	// Release and BuiltAt describe animap: the release tag held and when
+	// that file was built.
+	Release string    `json:",omitempty"`
+	BuiltAt time.Time `json:",omitzero"`
+	// CheckedAt is the last successful check for a newer file.
 	CheckedAt time.Time `json:",omitzero"`
 }
 
@@ -332,7 +375,12 @@ func (c *Client) Status() []SourceStatus {
 		}
 		out = append(out, animap)
 	}
-	return append(out, status("AniBridge", c.aniBridge), status("Anime-Lists", c.animeList))
+	for _, source := range []*fileSource{&c.aniBridge, &c.animeList} {
+		file := status(source.name, source.sourceState)
+		file.LoadedAt, file.CheckedAt = source.meta.FetchedAt, source.loadedAt
+		out = append(out, file)
+	}
+	return out
 }
 
 func NewClient(httpClient *http.Client) *Client {
@@ -342,54 +390,57 @@ func NewClient(httpClient *http.Client) *Client {
 	client := &Client{
 		url: DefaultURL, animeListsURL: DefaultAnimeListsURL,
 		httpClient: httpClient, maxAge: 24 * time.Hour, now: time.Now,
-		animapMinRows: animapMinRows,
+		animapMinRows: animapMinRows, stallTimeout: stallTimeout, answerWait: answerWait,
+		stepEnded: make(chan struct{}), readAnimap: loadAnimap,
 	}
+	client.aniBridge = fileSource{name: "AniBridge", file: "anibridge.json", parse: func(r io.Reader) (func() int, error) {
+		dataset, err := parseAniBridge(r)
+		if err != nil {
+			return nil, err
+		}
+		return func() int {
+			client.dataset = dataset
+			return dataset.entries
+		}, nil
+	}}
+	client.animeList = fileSource{name: "Anime-Lists", file: "anime-list.xml", parse: func(r io.Reader) (func() int, error) {
+		data, err := io.ReadAll(r)
+		if err != nil {
+			return nil, err
+		}
+		dataset, err := parseAnimeLists(data)
+		if err != nil {
+			return nil, err
+		}
+		return func() int {
+			client.animeLists = dataset
+			return len(dataset)
+		}, nil
+	}}
 	client.arm = newARMClient(httpClient, client.maxAge)
 	return client
 }
 
-// Dataset returns the mapping catalog, downloading a dataset when it is
-// older than a day. A failed download keeps the previous copy and is not
-// retried until its backoff passes, so an outage of the mapping host does
-// not stall every request behind a download that will fail again. animap is
-// not downloaded here: WarmAnimap keeps it current in the background, and
+// Dataset returns the mapping catalog. AniBridge and Anime-Lists are read
+// from their saved copies first and checked for a new file at start and then
+// once a day, in the background. A request waits for a dataset it has no
+// usable copy of, and up to answerWait for the host to confirm a held copy or
+// else for the changed file, only as long as its own deadline allows. A failed
+// download keeps the previous copy and is not retried until its backoff
+// passes, so an outage of the mapping host does not stall every request behind
+// a download that will fail again. animap is not downloaded here: WarmAnimap keeps it current, and
 // the catalog uses whatever copy it holds.
 func (c *Client) Dataset(ctx context.Context) (Catalog, error) {
-	c.mu.RLock()
-	if !c.due(c.aniBridge) && !c.due(c.animeList) {
-		catalog, err := c.catalog()
-		c.mu.RUnlock()
-		return catalog, err
-	}
-	c.mu.RUnlock()
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.due(c.aniBridge) {
-		dataset, err := c.downloadAniBridge(ctx)
-		if err != nil {
-			c.aniBridge.failed(err, c.clock())
-		} else {
-			c.dataset = dataset
-			c.aniBridge.loaded(dataset.entries, c.clock())
-		}
-	}
-	if c.due(c.animeList) {
-		animeLists, err := c.downloadAnimeLists(ctx)
-		if err != nil {
-			c.animeList.failed(err, c.clock())
-		} else {
-			c.animeLists = animeLists
-			c.animeList.loaded(len(animeLists), c.clock())
-		}
-	}
-	return c.catalog()
+	now := c.clock()
+	c.await(ctx, func() bool { return c.startDue(now, false) })
+	return c.catalog(now)
 }
 
-// due reports whether a dataset should be downloaded now.
-func (c *Client) due(s sourceState) bool {
-	now := c.clock()
-	fresh := !s.loadedAt.IsZero() && now.Sub(s.loadedAt) < c.maxAge
+// due reports whether a dataset should be downloaded at the given time.
+func (c *Client) due(s sourceState, now time.Time) bool {
+	fresh := !s.recheck && !s.loadedAt.IsZero() && now.Sub(s.loadedAt) < c.maxAge
 	return !fresh && !now.Before(s.retryAt)
 }
 
@@ -403,8 +454,8 @@ func (c *Client) clock() time.Time {
 // catalog builds the catalog from what is loaded. A dataset that never
 // loaded contributes a temporary error, so events wait for it rather than
 // being rejected for a mapping that may exist. animap is optional: without
-// it every lookup goes to the fallbacks.
-func (c *Client) catalog() (Catalog, error) {
+// it every lookup goes to the fallbacks. See AnimapUnavailable. now is when the request began.
+func (c *Client) catalog(now time.Time) (Catalog, error) {
 	var aniBridgeErr, animeListErr error
 	if c.dataset == nil {
 		aniBridgeErr = &TemporaryError{Err: errOrUnavailable(c.aniBridge.lastErr, "AniBridge mappings are not loaded")}
@@ -426,6 +477,7 @@ func (c *Client) catalog() (Catalog, error) {
 	return Catalog{
 		AniBridge: c.dataset, AnimeLists: c.animeLists, animap: animap, animapErr: animapErr, arm: c.arm,
 		aniBridgeErr: aniBridgeErr, animeListErr: animeListErr,
+		aniBridgeOld: c.aniBridge.unconfirmed(now), animeListOld: c.animeList.unconfirmed(now),
 	}, nil
 }
 
@@ -434,44 +486,4 @@ func errOrUnavailable(err error, message string) error {
 		return err
 	}
 	return errors.New(message)
-}
-
-func (c *Client) downloadAniBridge(ctx context.Context) (*Dataset, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create mappings request: %w", err)
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("download AniBridge mappings: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download AniBridge mappings: HTTP %d", resp.StatusCode)
-	}
-	return parseAniBridge(resp.Body)
-}
-
-func (c *Client) downloadAnimeLists(ctx context.Context) (AnimeListsDataset, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.animeListsURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create Anime-Lists request: %w", err)
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("download Anime-Lists mappings: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download Anime-Lists mappings: HTTP %d", resp.StatusCode)
-	}
-	const maxMappingsSize = 64 << 20
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMappingsSize+1))
-	if err != nil {
-		return nil, fmt.Errorf("read Anime-Lists mappings: %w", err)
-	}
-	if len(data) > maxMappingsSize {
-		return nil, fmt.Errorf("Anime-Lists mappings exceed %d bytes", maxMappingsSize)
-	}
-	return parseAnimeLists(data)
 }

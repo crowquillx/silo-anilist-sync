@@ -285,7 +285,7 @@ func main() {
 	srv := &server{mappings: mapping.NewClient(nil), status: newStatusStore(), pending: newPendingCompletions()}
 	// Until Silo sends the settings, animap uses its defaults.
 	srv.mappings.ConfigureAnimap(mapping.DefaultAnimapURL, pluginStateDir(pluginID))
-	go srv.startAnimapWithoutConfigure()
+	go srv.startAnimapWithoutConfigure(context.Background())
 	go pruneShokoIndexes(pluginStateDir(pluginID), time.Now())
 	authorization := device.NewService()
 	authorization.OnAuthorized = srv.onAuthorized

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -112,20 +113,33 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 			key.shokoIndexAt = shokoShows.builtAt
 		}
 	}
+	entries := snapshot.entries
+	if incremental {
+		entries = entriesChangedSince(entries, time.Unix(key.sinceUnix, 0))
+	}
+	// Once Silo's cursor is past these entries, an incremental import does not
+	// read them again until they change. So they are placed with mappings just
+	// checked, or else the cursor stays; see preparedImport.unconfirmed.
+	// With nothing to place, no mappings are needed.
+	mappings := func(context.Context) (mapping.Catalog, error) { return mapping.Catalog{}, nil }
+	if slices.ContainsFunc(entries, func(entry anilist.ListEntry) bool {
+		return ratings && anilist.RatingFromScore(entry.Score) > 0 || !ratings && entry.CompletedProgress() > 0
+	}) {
+		mappings = s.mappings.Checked
+	}
 	prepared, err := s.importCache().prepare(ctx, key, func(dataset mapping.Catalog) *preparedImport {
+		unconfirmed := dataset.ReverseUnconfirmed()
 		if ratings {
 			states := ratingStates(snapshot.entries, dataset)
-			return &preparedImport{states: states, summary: importSummary{full: true, entries: len(snapshot.entries), ratings: states.len()}}
-		}
-		entries := snapshot.entries
-		if incremental {
-			entries = entriesChangedSince(entries, time.Unix(key.sinceUnix, 0))
+			// Every import of ratings reads the whole list again.
+			return &preparedImport{states: states, unconfirmed: unconfirmed, summary: importSummary{full: true, entries: len(snapshot.entries), ratings: states.len()}}
 		}
 		states, unmapped, shokoSkipped := watchedStates(entries, dataset, shokoShows)
-		return &preparedImport{states: states, summary: importSummary{
+		return &preparedImport{states: states, unconfirmed: unconfirmed, summary: importSummary{
 			full: !incremental, entries: len(entries), states: states.len(), unmapped: unmapped, shokoSkipped: shokoSkipped,
+			again: unconfirmed != nil,
 		}}
-	}, s.mappings)
+	}, mappings)
 	if err != nil {
 		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: s.callFault(ctx, auth, userID, err)}, nil
 	}
@@ -137,8 +151,10 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 	}
 	end := min(total, offset+pageSize)
 	response := &pluginv1.WatchSyncListRemoteStateResponse{
-		Items:            prepared.states.page(offset, end),
-		CompleteSnapshot: !incremental,
+		Items: prepared.states.page(offset, end),
+		// A title missing from a complete snapshot of ratings lost its rating,
+		// so one that newer mappings may add must not look missing.
+		CompleteSnapshot: !incremental && !(ratings && prepared.unconfirmed != nil),
 	}
 	if end < total {
 		response.NextPageToken = formatPageToken(snapshot.fetchedAt, end)
@@ -151,6 +167,11 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 		// next traversal sees every entry updated at or after this snapshot.
 		response.NextCursor = formatImportCursor(snapshot.fetchedAt)
 		response.Warnings = append(unmappedWarnings(prepared.summary.unmapped), shokoSkippedWarnings(prepared.summary.shokoSkipped)...)
+		if prepared.unconfirmed != nil {
+			// Silo imports the items and keeps its cursor when none is given.
+			response.NextCursor = ""
+			response.Warnings = append(response.Warnings, fmt.Sprintf("These entries are read again at the next sync: %v", prepared.unconfirmed))
+		}
 	}
 	s.status.recordImport(ctx, userID, prepared.summary, ratings)
 	s.importCache().finished(prepared)
@@ -452,6 +473,9 @@ type preparedImport struct {
 	key     preparedKey
 	states  *packedStates
 	summary importSummary
+	// unconfirmed is set when newer mappings may place more of the entries.
+	// Silo's cursor must not move past them then.
+	unconfirmed error
 	// finishedAt is when the last page was served, or zero when another page
 	// was served since. importCache.mu guards it.
 	finishedAt time.Time
@@ -524,21 +548,26 @@ func (c *importCache) evictLocked() {
 	}
 }
 
-// prepare returns the expansion for key, building it with build when the
-// cached one is for another key.
-func (c *importCache) prepare(ctx context.Context, key preparedKey, build func(mapping.Catalog) *preparedImport, mappings *mapping.Client) (*preparedImport, error) {
-	c.preparedMu.Lock()
-	defer c.preparedMu.Unlock()
-	slot := preparedSlot{key.userID, key.ratings}
+// expansion returns the cached expansion for key, or nil.
+func (c *importCache) expansion(key preparedKey) *preparedImport {
 	c.mu.Lock()
-	cached := c.prepared[slot]
-	if cached != nil && cached.key == key {
-		cached.finishedAt = time.Time{}
-		c.mu.Unlock()
+	defer c.mu.Unlock()
+	cached := c.prepared[preparedSlot{key.userID, key.ratings}]
+	if cached == nil || cached.key != key {
+		return nil
+	}
+	cached.finishedAt = time.Time{}
+	return cached
+}
+
+// prepare returns the expansion for key, building it with build when the
+// cached one is for another key. The mappings, which may be downloading, are
+// waited for before preparedMu, so other imports go on meanwhile.
+func (c *importCache) prepare(ctx context.Context, key preparedKey, build func(mapping.Catalog) *preparedImport, mappings func(context.Context) (mapping.Catalog, error)) (*preparedImport, error) {
+	if cached := c.expansion(key); cached != nil {
 		return cached, nil
 	}
-	c.mu.Unlock()
-	dataset, err := mappings.Dataset(ctx)
+	dataset, err := mappings(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -547,6 +576,12 @@ func (c *importCache) prepare(ctx context.Context, key preparedKey, build func(m
 	if err := dataset.ReverseUnavailable(); err != nil {
 		return nil, err
 	}
+	c.preparedMu.Lock()
+	defer c.preparedMu.Unlock()
+	// Another call for the same traversal may have built it meanwhile.
+	if cached := c.expansion(key); cached != nil {
+		return cached, nil
+	}
 	prepared := build(dataset)
 	prepared.key = key
 	c.mu.Lock()
@@ -554,7 +589,7 @@ func (c *importCache) prepare(ctx context.Context, key preparedKey, build func(m
 	// An expansion is kept only beside its list, so both are dropped
 	// together. Without the list no later page can ask for it.
 	if snapshot := c.lists[key.userID]; snapshot != nil && snapshot.fetchedAt.Equal(key.snapshotAt) {
-		c.prepared[slot] = prepared
+		c.prepared[preparedSlot{key.userID, key.ratings}] = prepared
 	}
 	return prepared, nil
 }

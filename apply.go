@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -73,33 +74,55 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 	s.pending.add(ctx, verifiedKeys)
 	var dataset mapping.Catalog
 	var client *anilist.Client
+	deferred := false
 	if needsMapping {
+		client = anilist.NewClient(auth.GetCredentials().GetAccessToken(), s.anilistHTTP)
+		// Without time for one export, all of them are deferred below, so
+		// the mappings are not read.
+		deferred = deadlineTooClose(ctx, client, requestsPerEvent)
+	}
+	if needsMapping && !deferred {
 		var err error
 		loadStart := time.Now()
-		dataset, err = s.mappings.Dataset(ctx)
+		dataset, err = mappingsInTime(ctx, client, s.mappings.Dataset)
 		resolveUntil = resolveUntil.Add(time.Since(loadStart))
 		if err != nil {
 			return &pluginv1.WatchSyncApplyEventsResponse{Fault: faultFromError(err)}, nil
 		}
-		client = anilist.NewClient(auth.GetCredentials().GetAccessToken(), s.anilistHTTP)
 	}
 	shoko := s.exportShokoLookup(auth, resolveUntil)
-	batch := &exportBatch{client: client, locks: &s.entryLocks, pages: &s.pageHints, userID: userID, onlyExisting: behavior.onlyExistingEntries}
+	newBatch := func() *exportBatch {
+		return &exportBatch{client: client, locks: &s.entryLocks, pages: &s.pageHints, userID: userID, onlyExisting: behavior.onlyExistingEntries}
+	}
+	batch, late := newBatch(), newBatch()
 	planned := make([]*plannedExport, len(events))
+	// unmapped are the events the held mapping files do not place, though
+	// newer files may. Silo never sends a rejected play again, so these wait
+	// for a check of the files, after the other events are written.
+	var unmapped []int
+	var checked func(context.Context) (mapping.Catalog, error)
 	reachesAniList := make([]bool, len(events))
-	deferred := false
 	for i, event := range events {
 		if results[i] == nil {
 			reachesAniList[i] = needsAniList(event, behaviors[i], verified[i])
-			// Silo gives each call a deadline. Events that may not finish in
-			// time are handed back as rate limited, so Silo sends them again
-			// shortly without counting them as failures.
-			deferred = deferred || (reachesAniList[i] && (deadlineTooClose(ctx, client, requestsPerEvent) || time.Now().After(resolveUntil)))
-			if deferred && reachesAniList[i] {
-				results[i] = deferredResult(event.GetEventId())
+			unplaced := false
+			plan := func(ctx context.Context) {
+				planned[i], results[i], unplaced = planHeld(ctx, dataset, event, behaviors[i], verified[i], shoko)
+			}
+			if !reachesAniList[i] {
+				plan(ctx)
+			} else if deferred = deferred || !resolveInTime(ctx, client, resolveUntil, plan); deferred {
+				planned[i], results[i] = nil, deferredResult(event.GetEventId())
 				continue
 			}
-			if planned[i], results[i] = planEvent(ctx, dataset, event, behaviors[i], verified[i], shoko); planned[i] != nil {
+			if unplaced {
+				if len(unmapped) == 0 {
+					checked = s.mappings.StartCheck() // runs while the others are written
+				}
+				unmapped = append(unmapped, i)
+				continue
+			}
+			if planned[i] != nil {
 				batch.exports = append(batch.exports, planned[i])
 			}
 		}
@@ -108,11 +131,44 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 		}
 	}
 	batchFault := batch.apply(ctx)
+	if batchFault == nil && len(unmapped) > 0 {
+		// Without time for one export, all of them are deferred.
+		deferred = deadlineTooClose(ctx, client, requestsPerEvent)
+		if !deferred {
+			if newer, err := mappingsInTime(ctx, client, checked); err == nil {
+				dataset = newer
+			}
+		}
+		// ARM and Silo are asked again here, so this has a limit of its own.
+		resolveUntil = time.Now().Add(resolveTime)
+		shoko = s.exportShokoLookup(auth, resolveUntil)
+		for _, i := range unmapped {
+			unplaced := false
+			deferred = deferred || !resolveInTime(ctx, client, resolveUntil, func(ctx context.Context) {
+				planned[i], results[i], unplaced = planHeld(ctx, dataset, events[i], behaviors[i], verified[i], shoko)
+			})
+			if deferred {
+				planned[i], results[i] = nil, deferredResult(events[i].GetEventId())
+			} else if unplaced {
+				// The check failed. Silo counts this as one of its five
+				// attempts, without holding back the connection.
+				results[i] = applyErrorResult(events[i].GetEventId(), dataset.Unconfirmed())
+			}
+			if planned[i] != nil {
+				late.exports = append(late.exports, planned[i])
+			}
+		}
+		batchFault = late.apply(ctx)
+	}
 	var outcomes []exportOutcome
 	failure := ""
 	for i, event := range events {
 		if planned[i] != nil {
-			results[i] = batch.result(planned[i])
+			if slices.Contains(unmapped, i) {
+				results[i] = late.result(planned[i])
+			} else {
+				results[i] = batch.result(planned[i])
+			}
 		}
 		fault := results[i].GetFault()
 		if results[i] == nil {
@@ -175,6 +231,74 @@ func (s *server) notePendingCompletions(ctx context.Context, userID int, events 
 	}
 	s.pending.add(ctx, finished)
 	return keys, behaviors
+}
+
+// inTime ends ctx early enough for one export before the call's deadline.
+func inTime(ctx context.Context, client *anilist.Client) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok {
+		return context.WithDeadline(ctx, deadline.Add(-timeNeeded(client, requestsPerEvent)))
+	}
+	return context.WithCancel(ctx)
+}
+
+// mappingsInTime reads the mappings, which may wait for a download, leaving
+// time for one export before the call's deadline.
+func mappingsInTime(ctx context.Context, client *anilist.Client, read func(context.Context) (mapping.Catalog, error)) (mapping.Catalog, error) {
+	ctx, cancel := inTime(ctx, client)
+	defer cancel()
+	return read(ctx)
+}
+
+// resolveInTime runs plan, which may ask ARM and Silo, and reports whether it
+// was done in time. A service that hangs must not use up the call: once it is
+// past until, or too late for another export, the events left are deferred.
+// Silo gives each call a deadline, and one that misses it records nothing.
+// Deferred events are handed back as rate limited, so Silo sends them again
+// shortly without counting them as failures.
+func resolveInTime(ctx context.Context, client *anilist.Client, until time.Time, plan func(context.Context)) bool {
+	if deadlineTooClose(ctx, client, requestsPerEvent) || time.Now().After(until) {
+		return false
+	}
+	ctx, cancel := inTime(ctx, client)
+	defer cancel()
+	plan(ctx)
+	return ctx.Err() == nil
+}
+
+// planHeld plans an event with the held mapping files. unplaced is set instead
+// when they do not place it but newer files may.
+func planHeld(ctx context.Context, dataset mapping.Catalog, event *pluginv1.WatchSyncEvent, behavior watchBehavior, siloPlayed bool, shoko shokoLookup) (planned *plannedExport, result *pluginv1.WatchSyncApplyResult, unplaced bool) {
+	if needsAniList(event, behavior, siloPlayed) && dataset.Unconfirmed() != nil {
+		siloFailed := false
+		noted := shoko
+		if shoko != nil {
+			noted = func(ctx context.Context, mediaItemID string) (shokoEpisode, error) {
+				episode, err := shoko(ctx, mediaItemID)
+				siloFailed = err != nil
+				return episode, err
+			}
+		}
+		// ARM names an anime's AniList entry but not the episode in it, which
+		// newer files may, so it does not count as placing.
+		planned, result = planEvent(ctx, dataset.WithoutARM(), event, behavior, siloPlayed, noted)
+		if siloFailed {
+			return planned, result, false // no mapping helps, and a hanging Silo is not asked twice
+		}
+		// Without AniBridge's file there is nothing to be newer than, and ARM
+		// answers as well as it can.
+		if planned == nil && (isRejected(result) || dataset.AniBridge != nil) {
+			return nil, nil, true
+		}
+	}
+	planned, result = planEvent(ctx, dataset, event, behavior, siloPlayed, shoko)
+	if isRejected(result) && dataset.Unconfirmed() != nil {
+		return nil, nil, true
+	}
+	return planned, result, false
+}
+
+func isRejected(result *pluginv1.WatchSyncApplyResult) bool {
+	return result.GetStatus() == pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED
 }
 
 // deadlineTooClose reports whether the given AniList requests might not finish
