@@ -155,7 +155,7 @@ func (b *exportBatch) applyAnime(ctx context.Context, id int) error {
 		case pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY:
 			// The write may have arrived although its answer did not. A new
 			// read shows it, and only what is missing is written again.
-			if !b.writeRepeated && !errors.Is(err, errDeferred) && !deadlineTooClose(ctx, b.client, requestsPerEvent) {
+			if !b.writeRepeated && !deadlineTooClose(ctx, b.client, requestsPerEvent) {
 				b.writeRepeated = true
 				relying, _, err = b.applyTogether(ctx, id, relying)
 			}
