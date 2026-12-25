@@ -9,7 +9,6 @@ import (
 	"maps"
 	"math/rand"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -19,6 +18,7 @@ import (
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/crowquillx/silo-anilist-sync/anilist"
+	"github.com/crowquillx/silo-anilist-sync/internal/testhttp"
 	"github.com/crowquillx/silo-anilist-sync/mapping"
 )
 
@@ -669,7 +669,7 @@ func TestTokenRejectedMidBatchKeepsUnfinishedPlays(t *testing.T) {
 }
 
 func TestVerifiedZeroStopsJoinTheBatch(t *testing.T) {
-	silo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	silo := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v2/profiles" {
 			_, _ = w.Write([]byte(`{"items":[{"id":"profile-a","is_primary":true}]}`))
 			return

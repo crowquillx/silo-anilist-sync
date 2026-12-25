@@ -5,14 +5,15 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/crowquillx/silo-anilist-sync/anilist"
+	"github.com/crowquillx/silo-anilist-sync/internal/testhttp"
 	"github.com/crowquillx/silo-anilist-sync/mapping"
 )
 
@@ -40,6 +41,17 @@ func featureMappingClient() *mapping.Client {
 	return mapping.NewClient(&http.Client{Transport: mappingTransport(featureMappings)})
 }
 
+// onSimulatedTime runs a test whose requests go through the pacing every
+// AniList client of the plugin shares. The pacing is the real one, but its
+// waits take no time. They start afresh, whatever earlier tests sent.
+func onSimulatedTime(t *testing.T, test func(t *testing.T)) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(anilist.NewClient("", nil).EstimatedDelay(1))
+		test(t)
+	})
+}
+
 // fakeAniList answers GraphQL requests with handle and records them.
 type fakeAniList struct {
 	mu       sync.Mutex
@@ -53,7 +65,7 @@ type graphQLRequest struct {
 
 func (f *fakeAniList) serve(t *testing.T, handle func(graphQLRequest, http.ResponseWriter)) {
 	t.Helper()
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request graphQLRequest
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Error(err)
@@ -124,58 +136,62 @@ func newTestStatus() *statusStore {
 }
 
 func TestInvalidTokenFailsTheWholeBatchAndFlagsReconnect(t *testing.T) {
-	fake := &fakeAniList{}
-	fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"data":null,"errors":[{"message":"Invalid token","status":400}]}`))
+	onSimulatedTime(t, func(t *testing.T) {
+		fake := &fakeAniList{}
+		fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"data":null,"errors":[{"message":"Invalid token","status":400}]}`))
+		})
+		srv := &server{mappings: featureMappingClient(), status: newTestStatus()}
+		response, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{
+			Context: authContext("7"),
+			Events:  []*pluginv1.WatchSyncEvent{episodeEvent("a", 1), episodeEvent("b", 2)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL || len(response.GetResults()) != 0 {
+			t.Fatalf("response = %v", response)
+		}
+		if len(fake.requests) != 1 {
+			t.Fatalf("AniList requests = %d; the batch should stop at the first rejection", len(fake.requests))
+		}
+		_, accounts := srv.status.snapshot(context.Background())
+		if len(accounts) != 1 || !accounts[0].NeedsReconnect {
+			t.Fatalf("accounts = %#v", accounts)
+		}
 	})
-	srv := &server{mappings: featureMappingClient(), status: newTestStatus()}
-	response, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{
-		Context: authContext("7"),
-		Events:  []*pluginv1.WatchSyncEvent{episodeEvent("a", 1), episodeEvent("b", 2)},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if response.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL || len(response.GetResults()) != 0 {
-		t.Fatalf("response = %v", response)
-	}
-	if len(fake.requests) != 1 {
-		t.Fatalf("AniList requests = %d; the batch should stop at the first rejection", len(fake.requests))
-	}
-	_, accounts := srv.status.snapshot(context.Background())
-	if len(accounts) != 1 || !accounts[0].NeedsReconnect {
-		t.Fatalf("accounts = %#v", accounts)
-	}
 }
 
 func TestEventsPastTheDeadlineAreDeferredAsRateLimited(t *testing.T) {
-	fake := &fakeAniList{}
-	fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) { writeJSON(w, mediaAnswer(nil, 12)) })
-	srv := &server{mappings: featureMappingClient(), status: newTestStatus()}
-	ctx, cancel := context.WithTimeout(context.Background(), deadlineMargin/2)
-	defer cancel()
-	response, err := srv.ApplyEvents(ctx, &pluginv1.WatchSyncApplyEventsRequest{
-		Context: authContext("7"),
-		Events:  []*pluginv1.WatchSyncEvent{episodeEvent("a", 1), episodeEvent("b", 2)},
-	})
-	if err != nil || response.GetFault() != nil || len(response.GetResults()) != 2 {
-		t.Fatalf("response = %v, err = %v", response, err)
-	}
-	for _, result := range response.GetResults() {
-		if result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY ||
-			result.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_RATE_LIMITED ||
-			result.GetFault().GetRetryAfter().AsDuration() != deferredRetryAfter {
-			t.Fatalf("result = %v", result)
+	onSimulatedTime(t, func(t *testing.T) {
+		fake := &fakeAniList{}
+		fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) { writeJSON(w, mediaAnswer(nil, 12)) })
+		srv := &server{mappings: featureMappingClient(), status: newTestStatus()}
+		ctx, cancel := context.WithTimeout(context.Background(), deadlineMargin/2)
+		defer cancel()
+		response, err := srv.ApplyEvents(ctx, &pluginv1.WatchSyncApplyEventsRequest{
+			Context: authContext("7"),
+			Events:  []*pluginv1.WatchSyncEvent{episodeEvent("a", 1), episodeEvent("b", 2)},
+		})
+		if err != nil || response.GetFault() != nil || len(response.GetResults()) != 2 {
+			t.Fatalf("response = %v, err = %v", response, err)
 		}
-	}
-	if len(fake.requests) != 0 {
-		t.Fatalf("AniList requests = %d; deferred events must not start", len(fake.requests))
-	}
-	state, _ := srv.status.snapshot(context.Background())
-	if len(state.Problems) != 0 {
-		t.Fatalf("deferred events are not problems: %#v", state.Problems)
-	}
+		for _, result := range response.GetResults() {
+			if result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY ||
+				result.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_RATE_LIMITED ||
+				result.GetFault().GetRetryAfter().AsDuration() != deferredRetryAfter {
+				t.Fatalf("result = %v", result)
+			}
+		}
+		if len(fake.requests) != 0 {
+			t.Fatalf("AniList requests = %d; deferred events must not start", len(fake.requests))
+		}
+		state, _ := srv.status.snapshot(context.Background())
+		if len(state.Problems) != 0 {
+			t.Fatalf("deferred events are not problems: %#v", state.Problems)
+		}
+	})
 }
 
 func TestOnlySiloCompletedFlagAppliesAStop(t *testing.T) {
@@ -206,56 +222,58 @@ func TestConnectionSettingsTurnSwitchesOn(t *testing.T) {
 }
 
 func TestMovieRatingExport(t *testing.T) {
-	fake := &fakeAniList{}
-	fake.serve(t, func(request graphQLRequest, w http.ResponseWriter) {
-		if strings.Contains(request.Query, "SaveMediaListEntry") {
-			writeJSON(w, map[string]any{"data": map[string]any{"SaveMediaListEntry": map[string]any{"id": 1}}})
-			return
+	onSimulatedTime(t, func(t *testing.T) {
+		fake := &fakeAniList{}
+		fake.serve(t, func(request graphQLRequest, w http.ResponseWriter) {
+			if strings.Contains(request.Query, "SaveMediaListEntry") {
+				writeJSON(w, map[string]any{"data": map[string]any{"SaveMediaListEntry": map[string]any{"id": 1}}})
+				return
+			}
+			writeJSON(w, mediaAnswer(map[string]any{"id": 9, "progress": 1, "status": "COMPLETED", "score": 40}, 1))
+		})
+		srv := &server{mappings: featureMappingClient(), status: newTestStatus()}
+		set := pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SET_RATING
+		remove := pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_RATING
+		series := movieRatingEvent("series", "500", set, 8)
+		series.Media.MediaType = pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_SERIES
+		response, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{
+			Context: authContext("7"),
+			Events: []*pluginv1.WatchSyncEvent{
+				movieRatingEvent("set", "500", set, 8),
+				movieRatingEvent("remove", "500", remove, 0),
+				movieRatingEvent("unmapped", "999", set, 8),
+				movieRatingEvent("bad", "500", set, 11),
+				series,
+			},
+		})
+		if err != nil || response.GetFault() != nil {
+			t.Fatalf("response = %v, err = %v", response, err)
 		}
-		writeJSON(w, mediaAnswer(map[string]any{"id": 9, "progress": 1, "status": "COMPLETED", "score": 40}, 1))
-	})
-	srv := &server{mappings: featureMappingClient(), status: newTestStatus()}
-	set := pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SET_RATING
-	remove := pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_RATING
-	series := movieRatingEvent("series", "500", set, 8)
-	series.Media.MediaType = pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_SERIES
-	response, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{
-		Context: authContext("7"),
-		Events: []*pluginv1.WatchSyncEvent{
-			movieRatingEvent("set", "500", set, 8),
-			movieRatingEvent("remove", "500", remove, 0),
-			movieRatingEvent("unmapped", "999", set, 8),
-			movieRatingEvent("bad", "500", set, 11),
-			series,
-		},
-	})
-	if err != nil || response.GetFault() != nil {
-		t.Fatalf("response = %v, err = %v", response, err)
-	}
-	want := []pluginv1.WatchSyncApplyStatus{
-		pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED,
-		pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED,
-		pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED,
-		pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED,
-		pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED,
-	}
-	for i, result := range response.GetResults() {
-		if result.GetStatus() != want[i] {
-			t.Fatalf("result %d = %v", i, result)
+		want := []pluginv1.WatchSyncApplyStatus{
+			pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED,
+			pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED,
+			pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED,
+			pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED,
+			pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED,
 		}
-	}
-	// Both events concern one film, so only its final score is written.
-	mutations := fake.mutations()
-	if len(mutations) != 1 || mutations[0].Variables["scoreRaw"] != float64(0) {
-		t.Fatalf("mutations = %#v", mutations)
-	}
-	state, accounts := srv.status.snapshot(context.Background())
-	if len(state.Problems) != 3 || accounts[0].Exports.Applied != 2 || accounts[0].Exports.Rejected != 3 {
-		t.Fatalf("status = %#v, %#v", state.Problems, accounts[0].Exports)
-	}
-	if !strings.Contains(state.Problems[0].Item, "Film") {
-		t.Fatalf("problem item = %q", state.Problems[0].Item)
-	}
+		for i, result := range response.GetResults() {
+			if result.GetStatus() != want[i] {
+				t.Fatalf("result %d = %v", i, result)
+			}
+		}
+		// Both events concern one film, so only its final score is written.
+		mutations := fake.mutations()
+		if len(mutations) != 1 || mutations[0].Variables["scoreRaw"] != float64(0) {
+			t.Fatalf("mutations = %#v", mutations)
+		}
+		state, accounts := srv.status.snapshot(context.Background())
+		if len(state.Problems) != 3 || accounts[0].Exports.Applied != 2 || accounts[0].Exports.Rejected != 3 {
+			t.Fatalf("status = %#v, %#v", state.Problems, accounts[0].Exports)
+		}
+		if !strings.Contains(state.Problems[0].Item, "Film") {
+			t.Fatalf("problem item = %q", state.Problems[0].Item)
+		}
+	})
 }
 
 func listAnswer(entries ...map[string]any) map[string]any {
@@ -272,54 +290,58 @@ func listEntry(id, mediaID int, format, title string, progress int, score float6
 }
 
 func TestRatingTraversalIsACompleteMovieSnapshot(t *testing.T) {
-	fake := &fakeAniList{}
-	fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
-		writeJSON(w, listAnswer(
-			listEntry(1, 50, "MOVIE", "Scored Film", 1, 85),
-			listEntry(2, 99, "MOVIE", "Unmapped Film", 1, 70),
-			listEntry(3, 10, "TV", "Scored Show", 12, 90),
-			listEntry(4, 50, "MOVIE", "Unscored Film", 1, 0),
-		))
+	onSimulatedTime(t, func(t *testing.T) {
+		fake := &fakeAniList{}
+		fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
+			writeJSON(w, listAnswer(
+				listEntry(1, 50, "MOVIE", "Scored Film", 1, 85),
+				listEntry(2, 99, "MOVIE", "Unmapped Film", 1, 70),
+				listEntry(3, 10, "TV", "Scored Show", 12, 90),
+				listEntry(4, 50, "MOVIE", "Unscored Film", 1, 0),
+			))
+		})
+		srv := &server{mappings: featureMappingClient(), status: newTestStatus()}
+		response, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
+			Context: authContext("7"), PageSize: 10,
+			StateKinds: []pluginv1.WatchSyncRemoteStateKind{pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_RATING},
+		})
+		if err != nil || response.GetFault() != nil {
+			t.Fatalf("response = %v, err = %v", response, err)
+		}
+		if !response.GetCompleteSnapshot() || response.GetNextCursor() != ratingsCursor {
+			t.Fatalf("snapshot = %v, cursor = %q", response.GetCompleteSnapshot(), response.GetNextCursor())
+		}
+		items := response.GetItems()
+		if len(items) != 1 || items[0].GetRating().GetRating() != 9 || items[0].GetWatched() != nil ||
+			items[0].GetMedia().GetExternalIds()["tmdb"] != "500" || items[0].GetProviderItemKey() != "anilist:1:movie" {
+			t.Fatalf("items = %v", items)
+		}
 	})
-	srv := &server{mappings: featureMappingClient(), status: newTestStatus()}
-	response, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
-		Context: authContext("7"), PageSize: 10,
-		StateKinds: []pluginv1.WatchSyncRemoteStateKind{pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_RATING},
-	})
-	if err != nil || response.GetFault() != nil {
-		t.Fatalf("response = %v, err = %v", response, err)
-	}
-	if !response.GetCompleteSnapshot() || response.GetNextCursor() != ratingsCursor {
-		t.Fatalf("snapshot = %v, cursor = %q", response.GetCompleteSnapshot(), response.GetNextCursor())
-	}
-	items := response.GetItems()
-	if len(items) != 1 || items[0].GetRating().GetRating() != 9 || items[0].GetWatched() != nil ||
-		items[0].GetMedia().GetExternalIds()["tmdb"] != "500" || items[0].GetProviderItemKey() != "anilist:1:movie" {
-		t.Fatalf("items = %v", items)
-	}
 }
 
 func TestWatchedImportWarnsAboutUnmappedEntries(t *testing.T) {
-	fake := &fakeAniList{}
-	fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
-		writeJSON(w, listAnswer(
-			listEntry(1, 10, "TV", "Mapped Show", 2, 0),
-			listEntry(2, 77, "TV", "Unknown Show", 3, 0),
-		))
+	onSimulatedTime(t, func(t *testing.T) {
+		fake := &fakeAniList{}
+		fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
+			writeJSON(w, listAnswer(
+				listEntry(1, 10, "TV", "Mapped Show", 2, 0),
+				listEntry(2, 77, "TV", "Unknown Show", 3, 0),
+			))
+		})
+		srv := &server{mappings: featureMappingClient(), status: newTestStatus()}
+		response, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{Context: authContext("7"), PageSize: 10})
+		if err != nil || response.GetFault() != nil {
+			t.Fatalf("response = %v, err = %v", response, err)
+		}
+		warnings := response.GetWarnings()
+		if len(warnings) != 1 || !strings.Contains(warnings[0], "1 AniList entry has no") || !strings.Contains(warnings[0], "Unknown Show") {
+			t.Fatalf("warnings = %q", warnings)
+		}
+		_, accounts := srv.status.snapshot(context.Background())
+		if len(accounts) != 1 || accounts[0].UnmappedCount != 1 || accounts[0].UnmappedTitles[0].MediaID != 77 || accounts[0].ImportStates != 2 || !accounts[0].ImportFull {
+			t.Fatalf("accounts = %#v", accounts)
+		}
 	})
-	srv := &server{mappings: featureMappingClient(), status: newTestStatus()}
-	response, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{Context: authContext("7"), PageSize: 10})
-	if err != nil || response.GetFault() != nil {
-		t.Fatalf("response = %v, err = %v", response, err)
-	}
-	warnings := response.GetWarnings()
-	if len(warnings) != 1 || !strings.Contains(warnings[0], "1 AniList entry has no") || !strings.Contains(warnings[0], "Unknown Show") {
-		t.Fatalf("warnings = %q", warnings)
-	}
-	_, accounts := srv.status.snapshot(context.Background())
-	if len(accounts) != 1 || accounts[0].UnmappedCount != 1 || accounts[0].UnmappedTitles[0].MediaID != 77 || accounts[0].ImportStates != 2 || !accounts[0].ImportFull {
-		t.Fatalf("accounts = %#v", accounts)
-	}
 }
 
 func TestPageTokenFromAnotherSnapshotRestartsTheImport(t *testing.T) {
@@ -340,29 +362,31 @@ func TestPageTokenFromAnotherSnapshotRestartsTheImport(t *testing.T) {
 }
 
 func TestAccountsKeepTheirOwnListSnapshots(t *testing.T) {
-	fake := &fakeAniList{}
-	fake.serve(t, func(request graphQLRequest, w http.ResponseWriter) {
-		if request.Variables["userId"] == float64(7) {
-			writeJSON(w, listAnswer(listEntry(1, 10, "TV", "Seven", 2, 0)))
-			return
+	onSimulatedTime(t, func(t *testing.T) {
+		fake := &fakeAniList{}
+		fake.serve(t, func(request graphQLRequest, w http.ResponseWriter) {
+			if request.Variables["userId"] == float64(7) {
+				writeJSON(w, listAnswer(listEntry(1, 10, "TV", "Seven", 2, 0)))
+				return
+			}
+			writeJSON(w, listAnswer(listEntry(2, 10, "TV", "Eight", 3, 0)))
+		})
+		srv := &server{mappings: featureMappingClient()}
+		page := func(user, token string) *pluginv1.WatchSyncListRemoteStateResponse {
+			response, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{Context: authContext(user), PageSize: 1, PageToken: token})
+			if err != nil || response.GetFault() != nil {
+				t.Fatalf("response = %v, err = %v", response, err)
+			}
+			return response
 		}
-		writeJSON(w, listAnswer(listEntry(2, 10, "TV", "Eight", 3, 0)))
+		seven := page("7", "")
+		eight := page("8", "")
+		page("7", seven.GetNextPageToken())
+		page("8", eight.GetNextPageToken())
+		if len(fake.requests) != 2 {
+			t.Fatalf("AniList list requests = %d; interleaved traversals must not refetch", len(fake.requests))
+		}
 	})
-	srv := &server{mappings: featureMappingClient()}
-	page := func(user, token string) *pluginv1.WatchSyncListRemoteStateResponse {
-		response, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{Context: authContext(user), PageSize: 1, PageToken: token})
-		if err != nil || response.GetFault() != nil {
-			t.Fatalf("response = %v, err = %v", response, err)
-		}
-		return response
-	}
-	seven := page("7", "")
-	eight := page("8", "")
-	page("7", seven.GetNextPageToken())
-	page("8", eight.GetNextPageToken())
-	if len(fake.requests) != 2 {
-		t.Fatalf("AniList list requests = %d; interleaved traversals must not refetch", len(fake.requests))
-	}
 }
 
 func TestFullRescanRunsOncePerAccount(t *testing.T) {

@@ -6,16 +6,18 @@ import (
 	"errors"
 
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/crowquillx/silo-anilist-sync/internal/testhttp"
 )
 
 func TestAdvanceProgressDoesNotDecrease(t *testing.T) {
 	calls := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": map[string]any{"Media": map[string]any{
@@ -37,7 +39,7 @@ func TestAdvanceProgressDoesNotDecrease(t *testing.T) {
 
 func TestAdvanceProgressCompletesNewEntryAtEpisodeCount(t *testing.T) {
 	calls := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		var body struct {
 			Variables map[string]any `json:"variables"`
@@ -69,7 +71,7 @@ func TestAdvanceProgressCompletesNewEntryAtEpisodeCount(t *testing.T) {
 
 func TestAdvanceProgressIfExistingSkipsMissingEntry(t *testing.T) {
 	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
 		var body struct {
 			Query string `json:"query"`
@@ -101,7 +103,7 @@ func TestAdvanceProgressIfExistingSkipsMissingEntry(t *testing.T) {
 
 func TestAdvanceProgressIfExistingAllowsExistingEntry(t *testing.T) {
 	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
 		var body struct {
 			Query     string         `json:"query"`
@@ -137,7 +139,7 @@ func TestAdvanceProgressIfExistingAllowsExistingEntry(t *testing.T) {
 func TestAdvanceProgressIfExistingUsesAuthenticatedAccount(t *testing.T) {
 	mutations := make(map[string]int)
 	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
 		token := r.Header.Get("Authorization")
 		var body struct {
@@ -183,7 +185,7 @@ func TestAdvanceProgressIfExistingUsesAuthenticatedAccount(t *testing.T) {
 func entryServer(t *testing.T, episodes any, entry map[string]any, mutation *map[string]any) *Client {
 	t.Helper()
 	calls := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		var body struct {
 			Variables map[string]any `json:"variables"`
@@ -261,7 +263,7 @@ func TestMappingPastKnownTotalIsAMismatch(t *testing.T) {
 }
 
 func TestInvalidTokenIsRecognizedFromErrorBody(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		// AniList's real answer to a revoked or expired token.
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"data":null,"errors":[{"message":"Invalid token","status":400}]}`))
@@ -277,7 +279,7 @@ func TestInvalidTokenIsRecognizedFromErrorBody(t *testing.T) {
 }
 
 func TestErrorBodyMessageIsKeptForOtherStatuses(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"data":{"Media":null},"errors":[{"message":"Not Found.","status":404}]}`))
 	}))
@@ -363,7 +365,7 @@ func TestRatingFromScore(t *testing.T) {
 }
 
 func TestAdvanceProgressRejectsMappingPastKnownTotal(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Media": map[string]any{
 			"episodes": 12, "mediaListEntry": nil,
 		}}})
@@ -377,7 +379,7 @@ func TestAdvanceProgressRejectsMappingPastKnownTotal(t *testing.T) {
 }
 
 func TestListEntriesFlattensListsAndDeduplicatesEntries(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Query     string         `json:"query"`
 			Variables map[string]any `json:"variables"`
@@ -442,77 +444,83 @@ func TestListEntriesFlattensListsAndDeduplicatesEntries(t *testing.T) {
 }
 
 func TestClientPacesRequestsFromRateLimitHeaders(t *testing.T) {
-	var lastRequest time.Time
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		now := time.Now()
-		if !lastRequest.IsZero() && now.Sub(lastRequest) < 75*time.Millisecond {
-			w.Header().Set("Retry-After", "1")
-			w.WriteHeader(http.StatusTooManyRequests)
-			return
-		}
-		lastRequest = now
-		w.Header().Set("X-RateLimit-Limit", "600")
-		w.Header().Set("X-RateLimit-Remaining", "599")
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
-			"lists": []any{},
-		}}})
-	}))
-	defer server.Close()
+	synctest.Test(t, func(t *testing.T) {
+		var lastRequest time.Time
+		server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			now := time.Now()
+			if !lastRequest.IsZero() && now.Sub(lastRequest) < 75*time.Millisecond {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			lastRequest = now
+			w.Header().Set("X-RateLimit-Limit", "600")
+			w.Header().Set("X-RateLimit-Remaining", "599")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
+				"lists": []any{},
+			}}})
+		}))
+		defer server.Close()
 
-	client := NewClient("token", server.Client())
-	client.Endpoint = server.URL
-	for request := 1; request <= 2; request++ {
-		if _, err := client.ListEntries(context.Background(), 7); err != nil {
-			t.Fatalf("ListEntries(%d): %v", request, err)
+		client := NewClient("token", server.Client())
+		client.Endpoint = server.URL
+		for request := 1; request <= 2; request++ {
+			if _, err := client.ListEntries(context.Background(), 7); err != nil {
+				t.Fatalf("ListEntries(%d): %v", request, err)
+			}
 		}
-	}
+	})
 }
 
 func TestClientPreservesRateLimitRetryAfter(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Retry-After", "60")
-		w.WriteHeader(http.StatusTooManyRequests)
-	}))
-	defer server.Close()
+	synctest.Test(t, func(t *testing.T) {
+		server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer server.Close()
 
-	client := NewClient("token", server.Client())
-	client.Endpoint = server.URL
-	_, err := client.ListEntries(context.Background(), 7)
-	apiErr, ok := err.(*Error)
-	if !ok {
-		t.Fatalf("error = %T %v, want *Error", err, err)
-	}
-	if apiErr.Status != http.StatusTooManyRequests || apiErr.RetryAfter != time.Minute {
-		t.Fatalf("error = %#v, want HTTP 429 with 1m retry", apiErr)
-	}
+		client := NewClient("token", server.Client())
+		client.Endpoint = server.URL
+		_, err := client.ListEntries(context.Background(), 7)
+		apiErr, ok := err.(*Error)
+		if !ok {
+			t.Fatalf("error = %T %v, want *Error", err, err)
+		}
+		if apiErr.Status != http.StatusTooManyRequests || apiErr.RetryAfter != time.Minute {
+			t.Fatalf("error = %#v, want HTTP 429 with 1m retry", apiErr)
+		}
+	})
 }
 
 func TestListEntriesLongBudgetAllowsSlowLargeListImport(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		time.Sleep(3 * time.Second)
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
-			"lists": []any{},
-		}}})
-	}))
-	defer server.Close()
+	synctest.Test(t, func(t *testing.T) {
+		server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			time.Sleep(3 * time.Second)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
+				"lists": []any{},
+			}}})
+		}))
+		defer server.Close()
 
-	// The default 15s budget must be extended for full-list imports.
-	client := NewClient("token", nil)
-	client.Endpoint = server.URL
-	if _, err := client.ListEntries(context.Background(), 7); err != nil {
-		t.Fatalf("default-budget client failed on a slow import: %v", err)
-	}
+		// The default 15s budget must be extended for full-list imports.
+		client := NewClient("token", nil)
+		client.Endpoint = server.URL
+		if _, err := client.ListEntries(context.Background(), 7); err != nil {
+			t.Fatalf("default-budget client failed on a slow import: %v", err)
+		}
 
-	// An explicit caller-configured timeout must still be honored.
-	short := NewClient("token", &http.Client{Timeout: time.Second})
-	short.Endpoint = server.URL
-	started := time.Now()
-	if _, err := short.ListEntries(context.Background(), 7); err == nil {
-		t.Fatal("explicit 1s timeout should still fail on a 3s import")
-	}
-	if elapsed := time.Since(started); elapsed < 900*time.Millisecond {
-		t.Fatalf("short client failed after %v, want the 1s timeout to fire", elapsed)
-	}
+		// An explicit caller-configured timeout must still be honored.
+		short := NewClient("token", &http.Client{Timeout: time.Second})
+		short.Endpoint = server.URL
+		started := time.Now()
+		if _, err := short.ListEntries(context.Background(), 7); err == nil {
+			t.Fatal("explicit 1s timeout should still fail on a 3s import")
+		}
+		if elapsed := time.Since(started); elapsed < 900*time.Millisecond {
+			t.Fatalf("short client failed after %v, want the 1s timeout to fire", elapsed)
+		}
+	})
 }
 
 func TestLimiterStretchesIntervalAcrossRemainingBudget(t *testing.T) {
@@ -541,7 +549,7 @@ func TestLimiterStretchesIntervalAcrossRemainingBudget(t *testing.T) {
 }
 
 func TestOversizedResponseIsReportedAsTooLarge(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		// Valid JSON once whole, so cutting it at the limit used to surface
 		// as a decode error.
 		_, _ = w.Write([]byte(`{"data":{"Viewer":{"id":7,"name":"`))
@@ -560,7 +568,7 @@ func TestOversizedResponseIsReportedAsTooLarge(t *testing.T) {
 
 func TestResponseAtTheSizeLimitIsRead(t *testing.T) {
 	const prefix, suffix = `{"data":{"Viewer":{"id":7,"name":"`, `"}}}`
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(prefix + strings.Repeat("x", 4<<20-len(prefix)-len(suffix)) + suffix))
 	}))
 	defer server.Close()
