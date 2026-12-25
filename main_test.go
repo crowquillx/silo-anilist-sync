@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,17 +20,13 @@ import (
 
 func TestExchangeAPIKeyConnectsAndSetsExpiry(t *testing.T) {
 	onSimulatedTime(t, func(t *testing.T) {
-		upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Viewer": map[string]any{
+		(&fakeAniList{}).serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
+			writeJSON(w, map[string]any{"data": map[string]any{"Viewer": map[string]any{
 				"id": 7, "name": "tester",
 				"avatar":  map[string]any{"large": "http://x/y.png"},
 				"siteUrl": "https://anilist.co/user/tester",
 			}}})
-		}))
-		defer upstream.Close()
-		old := anilist.Endpoint
-		anilist.Endpoint = upstream.URL
-		t.Cleanup(func() { anilist.Endpoint = old })
+		})
 
 		resp, err := (&server{}).ExchangeAPIKey(context.Background(), &pluginv1.WatchSyncExchangeAPIKeyRequest{
 			ApiKey: "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE3MDAwMDAwMDAsInN1YiI6IjEyMyJ9.e30",
@@ -60,13 +55,9 @@ func TestExchangeAPIKeyConnectsAndSetsExpiry(t *testing.T) {
 
 func TestExchangeAPIKeyRejectsInvalidCredential(t *testing.T) {
 	onSimulatedTime(t, func(t *testing.T) {
-		upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		(&fakeAniList{}).serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
 			w.WriteHeader(http.StatusUnauthorized)
-		}))
-		defer upstream.Close()
-		old := anilist.Endpoint
-		anilist.Endpoint = upstream.URL
-		t.Cleanup(func() { anilist.Endpoint = old })
+		})
 
 		resp, err := (&server{}).ExchangeAPIKey(context.Background(), &pluginv1.WatchSyncExchangeAPIKeyRequest{
 			ApiKey: "garbage.token.value",
@@ -234,18 +225,6 @@ func TestManifestAdvertisesWatchedImportAndDeviceCodeConfiguration(t *testing.T)
 	}
 }
 
-func TestWatchBehaviorParsesExistingOnlySetting(t *testing.T) {
-	if behavior := watchBehaviorFromConfig(nil); behavior.onlyExistingEntries {
-		t.Fatal("only_existing_entries must default to false")
-	}
-	behavior := watchBehaviorFromConfig(&pluginv1.WatchSyncProviderConfig{Values: map[string]string{
-		"provider.only_existing_entries": "true",
-	}})
-	if !behavior.onlyExistingEntries {
-		t.Fatal("only_existing_entries=true was not parsed")
-	}
-}
-
 func TestRemoteStatesExpandAniListProgressIntoMappedEpisodes(t *testing.T) {
 	entry := anilist.ListEntry{ID: 9, MediaID: 42, Status: "CURRENT", Progress: 2, UpdatedAt: 1756500000}
 	entry.Media.ID = 42
@@ -366,17 +345,7 @@ func TestOnlyExistingEntriesSkipsMissingTarget(t *testing.T) {
 	dataset := mapping.Catalog{AniBridge: mapping.NewDataset(mapping.Descriptors{
 		"tvdb_show:1:s1": {"anilist:10": {"1-12": "1-12"}},
 	})}
-	event := &pluginv1.WatchSyncEvent{
-		EventId:   "existing-only-missing",
-		Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED,
-		Origin:    pluginv1.WatchSyncOrigin_WATCH_SYNC_ORIGIN_PLAYBACK_COMPLETION,
-		Media: &pluginv1.WatchSyncMedia{
-			MediaType:         pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE,
-			SeasonNumber:      1,
-			EpisodeNumber:     3,
-			SeriesExternalIds: map[string]string{"tvdb": "1"},
-		},
-	}
+	event := showEvent("existing-only-missing", 1, 3)
 	result := applyEvent(context.Background(), client, dataset, event, watchBehavior{onlyExistingEntries: true})
 	if result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
 		t.Fatalf("status = %v, want no change; fault = %#v", result.GetStatus(), result.GetFault())
@@ -420,17 +389,7 @@ func TestOnlyExistingEntriesAppliesMixedTargets(t *testing.T) {
 			"anilist:11": {"1-12": "1-12"},
 		},
 	})}
-	event := &pluginv1.WatchSyncEvent{
-		EventId:   "existing-only-mixed",
-		Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED,
-		Origin:    pluginv1.WatchSyncOrigin_WATCH_SYNC_ORIGIN_PLAYBACK_COMPLETION,
-		Media: &pluginv1.WatchSyncMedia{
-			MediaType:         pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE,
-			SeasonNumber:      1,
-			EpisodeNumber:     3,
-			SeriesExternalIds: map[string]string{"tvdb": "1"},
-		},
-	}
+	event := showEvent("existing-only-mixed", 1, 3)
 	result := applyEvent(context.Background(), client, dataset, event, watchBehavior{onlyExistingEntries: true})
 	if result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
 		t.Fatalf("status = %v, want applied; fault = %#v", result.GetStatus(), result.GetFault())
@@ -458,17 +417,8 @@ func TestManualWatchedMarksRequireExplicitToggle(t *testing.T) {
 	dataset := mapping.Catalog{AniBridge: mapping.NewDataset(mapping.Descriptors{
 		"tvdb_show:1:s1": {"anilist:10": {"1-12": "1-12"}},
 	})}
-	event := &pluginv1.WatchSyncEvent{
-		EventId:   "manual-1",
-		Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED,
-		Origin:    pluginv1.WatchSyncOrigin_WATCH_SYNC_ORIGIN_RECONCILIATION,
-		Media: &pluginv1.WatchSyncMedia{
-			MediaType:         pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE,
-			SeasonNumber:      1,
-			EpisodeNumber:     3,
-			SeriesExternalIds: map[string]string{"tvdb": "1"},
-		},
-	}
+	event := showEvent("manual-1", 1, 3)
+	event.Origin = pluginv1.WatchSyncOrigin_WATCH_SYNC_ORIGIN_RECONCILIATION
 	if result := applyEvent(context.Background(), client, dataset, event, watchBehavior{}); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
 		t.Fatalf("disabled status = %v", result.GetStatus())
 	}
@@ -501,17 +451,10 @@ func TestPlaybackStopFollowsSiloCompletedFlag(t *testing.T) {
 	dataset := mapping.Catalog{AniBridge: mapping.NewDataset(mapping.Descriptors{
 		"tvdb_show:1:s1": {"anilist:10": {"1-12": "1-12"}},
 	})}
-	event := &pluginv1.WatchSyncEvent{
-		EventId:           "playback-1",
-		Operation:         pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP,
-		CompletionPercent: 95,
-		Media: &pluginv1.WatchSyncMedia{
-			MediaType:         pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE,
-			SeasonNumber:      1,
-			EpisodeNumber:     3,
-			SeriesExternalIds: map[string]string{"tvdb": "1"},
-		},
-	}
+	event := showEvent("playback-1", 1, 3)
+	event.Operation = pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP
+	event.Origin = pluginv1.WatchSyncOrigin_WATCH_SYNC_ORIGIN_UNSPECIFIED
+	event.CompletionPercent = 95
 	// A threshold saved by an earlier version is ignored: Silo's completed
 	// flag alone decides, whatever the position.
 	behavior := watchBehaviorFromConfig(&pluginv1.WatchSyncProviderConfig{Values: map[string]string{
@@ -652,79 +595,24 @@ func TestFaultFromError(t *testing.T) {
 	}
 }
 
-// stubMappingTransport serves canned AniBridge and Anime-Lists artifacts for
-// the mapping.Client without touching the network, mirroring how tests stub
-// anilist.Endpoint.
-type stubMappingTransport struct{}
-
-func (stubMappingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	status, body := http.StatusNotFound, ""
-	switch req.URL.String() {
-	case mapping.DefaultURL:
-		status, body = http.StatusOK, `{"$meta":{"schema_version":"3.0.0"},"tvdb_show:100:s1":{"anilist:10":{"1-12":"1-12"}},"tvdb_show:200:s1":{"anilist:11":{"1-12":"1-12"}}}`
-	case mapping.DefaultAnimeListsURL:
-		status, body = http.StatusOK, `<anime-list/>`
-	}
-	return &http.Response{
-		StatusCode: status,
-		Status:     http.StatusText(status),
-		Header:     make(http.Header),
-		Body:       io.NopCloser(strings.NewReader(body)),
-		Request:    req,
-	}, nil
-}
+const stubMappings mappingTransport = `{"$meta":{"schema_version":"3.0.0"},"tvdb_show:100:s1":{"anilist:10":{"1-12":"1-12"}},"tvdb_show:200:s1":{"anilist:11":{"1-12":"1-12"}}}`
 
 func TestListRemoteStateWalksPaginationWithSingleUpstreamImport(t *testing.T) {
 	onSimulatedTime(t, func(t *testing.T) {
-		anilistCalls := 0
-		upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			anilistCalls++
-			var body struct {
-				Variables map[string]any `json:"variables"`
+		fake := &fakeAniList{}
+		fake.serve(t, func(request graphQLRequest, w http.ResponseWriter) {
+			if request.Variables["userId"] != float64(7) {
+				t.Fatalf("variables = %#v", request.Variables)
 			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Fatal(err)
-			}
-			if body.Variables["userId"] != float64(7) {
-				t.Fatalf("variables = %#v", body.Variables)
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
-				"lists": []map[string]any{{"entries": []map[string]any{
-					{
-						"id": 1, "mediaId": 10, "status": "CURRENT", "progress": 1,
-						"media": map[string]any{
-							"id": 10, "format": "TV", "episodes": 12,
-							"title":     map[string]any{"romaji": "Alpha"},
-							"startDate": map[string]any{"year": 2020},
-						},
-					},
-					{
-						"id": 2, "mediaId": 11, "status": "CURRENT", "progress": 1,
-						"media": map[string]any{
-							"id": 11, "format": "TV", "episodes": 12,
-							"title":     map[string]any{"romaji": "Beta"},
-							"startDate": map[string]any{"year": 2021},
-						},
-					},
-				}}},
-			}}})
-		}))
-		defer upstream.Close()
-		old := anilist.Endpoint
-		anilist.Endpoint = upstream.URL
-		t.Cleanup(func() { anilist.Endpoint = old })
+			writeJSON(w, listAnswer(listEntry(1, 10, "TV", "Alpha", 1, 0), listEntry(2, 11, "TV", "Beta", 1, 0)))
+		})
 
-		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: stubMappingTransport{}})}
+		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: stubMappings})}
 		request := func(pageToken string) *pluginv1.WatchSyncListRemoteStateRequest {
 			return &pluginv1.WatchSyncListRemoteStateRequest{
 				PageToken: pageToken,
 				PageSize:  1,
-				Context: &pluginv1.WatchSyncAuthenticatedContext{
-					Credentials: &pluginv1.WatchSyncCredentials{
-						AccessToken:      "token",
-						SecretAttributes: map[string]string{"user_id": "7"},
-					},
-				},
+				Context:   authContext("7"),
 			}
 		}
 
@@ -756,51 +644,25 @@ func TestListRemoteStateWalksPaginationWithSingleUpstreamImport(t *testing.T) {
 		if total != 2 {
 			t.Fatalf("total items = %d, want 2", total)
 		}
-		if anilistCalls != 1 {
-			t.Fatalf("AniList upstream calls = %d, want 1 cached import across pages", anilistCalls)
+		if len(fake.requests) != 1 {
+			t.Fatalf("AniList upstream calls = %d, want 1 cached import across pages", len(fake.requests))
 		}
 	})
 }
 
 func TestListRemoteStateIncrementalCursorSkipsUnchangedEntries(t *testing.T) {
 	onSimulatedTime(t, func(t *testing.T) {
-		upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
-				"lists": []map[string]any{{"entries": []map[string]any{
-					{
-						"id": 1, "mediaId": 10, "status": "CURRENT", "progress": 1, "updatedAt": 100,
-						"media": map[string]any{
-							"id": 10, "format": "TV", "episodes": 12,
-							"title":     map[string]any{"romaji": "Alpha"},
-							"startDate": map[string]any{"year": 2020},
-						},
-					},
-					{
-						"id": 2, "mediaId": 11, "status": "CURRENT", "progress": 1, "updatedAt": 900,
-						"media": map[string]any{
-							"id": 11, "format": "TV", "episodes": 12,
-							"title":     map[string]any{"romaji": "Beta"},
-							"startDate": map[string]any{"year": 2021},
-						},
-					},
-				}}},
-			}}})
-		}))
-		defer upstream.Close()
-		old := anilist.Endpoint
-		anilist.Endpoint = upstream.URL
-		t.Cleanup(func() { anilist.Endpoint = old })
+		unchanged, changed := listEntry(1, 10, "TV", "Alpha", 1, 0), listEntry(2, 11, "TV", "Beta", 1, 0)
+		unchanged["updatedAt"], changed["updatedAt"] = 100, 900
+		(&fakeAniList{}).serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
+			writeJSON(w, listAnswer(unchanged, changed))
+		})
 
-		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: stubMappingTransport{}})}
+		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: stubMappings})}
 		response, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
 			Cursor:   "inc:500",
 			PageSize: 25,
-			Context: &pluginv1.WatchSyncAuthenticatedContext{
-				Credentials: &pluginv1.WatchSyncCredentials{
-					AccessToken:      "token",
-					SecretAttributes: map[string]string{"user_id": "7"},
-				},
-			},
+			Context:  authContext("7"),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -830,7 +692,7 @@ func TestListRemoteStateContinuationAvoidsRepeatedExpansion(t *testing.T) {
 		entries[index].Media.Format = "TV"
 		entries[index].Media.Title.Romaji = "Example Anime"
 	}
-	mappings := mapping.NewClient(&http.Client{Transport: stubMappingTransport{}})
+	mappings := mapping.NewClient(&http.Client{Transport: stubMappings})
 	newServer := func() *server {
 		return &server{
 			mappings: mappings,
@@ -841,10 +703,7 @@ func TestListRemoteStateContinuationAvoidsRepeatedExpansion(t *testing.T) {
 		return &pluginv1.WatchSyncListRemoteStateRequest{
 			PageToken: pageToken,
 			PageSize:  1,
-			Context: &pluginv1.WatchSyncAuthenticatedContext{Credentials: &pluginv1.WatchSyncCredentials{
-				AccessToken:      "token",
-				SecretAttributes: map[string]string{"user_id": "7"},
-			}},
+			Context:   authContext("7"),
 		}
 	}
 
@@ -900,23 +759,15 @@ func TestListRemoteStatePreparedCacheTracksCursorAndFullScanMode(t *testing.T) {
 		entries[index].Media.Title.Romaji = "Example Anime"
 	}
 	srv := &server{
-		mappings: mapping.NewClient(&http.Client{Transport: stubMappingTransport{}}),
+		mappings: mapping.NewClient(&http.Client{Transport: stubMappings}),
 		imports:  seededImports(7, entries, time.Now()),
 	}
 	request := func(cursor string, fullScan bool) *pluginv1.WatchSyncListRemoteStateRequest {
-		return &pluginv1.WatchSyncListRemoteStateRequest{
-			Cursor:   cursor,
-			PageSize: 25,
-			Context: &pluginv1.WatchSyncAuthenticatedContext{
-				Credentials: &pluginv1.WatchSyncCredentials{
-					AccessToken:      "token",
-					SecretAttributes: map[string]string{"user_id": "7"},
-				},
-				ProviderConfig: &pluginv1.WatchSyncProviderConfig{Values: map[string]string{
-					"provider.import_full_scan": strconv.FormatBool(fullScan),
-				}},
-			},
-		}
+		auth := authContext("7")
+		auth.ProviderConfig = &pluginv1.WatchSyncProviderConfig{Values: map[string]string{
+			"provider.import_full_scan": strconv.FormatBool(fullScan),
+		}}
+		return &pluginv1.WatchSyncListRemoteStateRequest{Cursor: cursor, PageSize: 25, Context: auth}
 	}
 
 	response, err := srv.ListRemoteState(context.Background(), request("inc:900", false))
@@ -946,25 +797,15 @@ func TestListRemoteStatePreparedCacheTracksCursorAndFullScanMode(t *testing.T) {
 
 func TestListRemoteStateCachesEmptyImport(t *testing.T) {
 	onSimulatedTime(t, func(t *testing.T) {
-		upstreamCalls := 0
-		upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			upstreamCalls++
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
-				"lists": []any{},
-			}}})
-		}))
-		defer upstream.Close()
-		oldEndpoint := anilist.Endpoint
-		anilist.Endpoint = upstream.URL
-		t.Cleanup(func() { anilist.Endpoint = oldEndpoint })
+		fake := &fakeAniList{}
+		fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
+			writeJSON(w, map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{"lists": []any{}}}})
+		})
 
-		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: stubMappingTransport{}})}
+		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: stubMappings})}
 		request := &pluginv1.WatchSyncListRemoteStateRequest{
 			PageSize: 25,
-			Context: &pluginv1.WatchSyncAuthenticatedContext{Credentials: &pluginv1.WatchSyncCredentials{
-				AccessToken:      "token",
-				SecretAttributes: map[string]string{"user_id": "7"},
-			}},
+			Context:  authContext("7"),
 		}
 		for attempt := 0; attempt < 2; attempt++ {
 			response, err := srv.ListRemoteState(context.Background(), request)
@@ -975,8 +816,8 @@ func TestListRemoteStateCachesEmptyImport(t *testing.T) {
 				t.Fatalf("empty import attempt %d response = %#v", attempt+1, response)
 			}
 		}
-		if upstreamCalls != 1 {
-			t.Fatalf("empty import upstream calls = %d, want one cached request", upstreamCalls)
+		if len(fake.requests) != 1 {
+			t.Fatalf("empty import upstream calls = %d, want one cached request", len(fake.requests))
 		}
 	})
 }
@@ -990,17 +831,14 @@ func TestListRemoteStateConcurrentPagesSharePreparedSnapshot(t *testing.T) {
 		entries[index].Media.Title.Romaji = "Example Anime"
 	}
 	srv := &server{
-		mappings: mapping.NewClient(&http.Client{Transport: stubMappingTransport{}}),
+		mappings: mapping.NewClient(&http.Client{Transport: stubMappings}),
 		imports:  seededImports(7, entries, time.Now()),
 	}
 	request := func(pageToken string) *pluginv1.WatchSyncListRemoteStateRequest {
 		return &pluginv1.WatchSyncListRemoteStateRequest{
 			PageToken: pageToken,
 			PageSize:  1,
-			Context: &pluginv1.WatchSyncAuthenticatedContext{Credentials: &pluginv1.WatchSyncCredentials{
-				AccessToken:      "token",
-				SecretAttributes: map[string]string{"user_id": "7"},
-			}},
+			Context:   authContext("7"),
 		}
 	}
 	first, err := srv.ListRemoteState(context.Background(), request(""))

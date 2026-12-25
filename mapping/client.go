@@ -1,11 +1,14 @@
 package mapping
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,7 +83,7 @@ func (c Catalog) Reverse(anilistID, progress int) []MediaSource {
 		sources = append(sources, answer.defaults...)
 	}
 	sources = enrichSources(sources, fallback)
-	if !hasMovie(sources) {
+	if !slices.ContainsFunc(sources, func(s MediaSource) bool { return s.Movie }) {
 		for _, source := range fallback {
 			if source.Movie {
 				sources = append(sources, source)
@@ -88,15 +91,6 @@ func (c Catalog) Reverse(anilistID, progress int) []MediaSource {
 		}
 	}
 	return sources
-}
-
-func hasMovie(sources []MediaSource) bool {
-	for _, source := range sources {
-		if source.Movie {
-			return true
-		}
-	}
-	return false
 }
 
 // enrichSources adds AniBridge's other ids to the animap sources naming the
@@ -113,13 +107,8 @@ func enrichSources(sources, fallback []MediaSource) []MediaSource {
 				!source.Movie && (other.Season != source.Season || other.Episode != source.Episode) {
 				continue
 			}
-			ids := make(map[string]string, len(other.ExternalIDs))
-			for provider, id := range other.ExternalIDs {
-				ids[provider] = id
-			}
-			for provider, id := range source.ExternalIDs {
-				ids[provider] = id
-			}
+			ids := maps.Clone(other.ExternalIDs)
+			maps.Copy(ids, source.ExternalIDs)
 			sources[i].ExternalIDs = ids
 			break
 		}
@@ -198,7 +187,7 @@ func (c Catalog) Resolve(ctx context.Context, provider, id string, season, episo
 		if len(candidate) == 0 {
 			continue
 		}
-		if resolved != nil && !sameProgress(resolved, candidate) {
+		if resolved != nil && !maps.Equal(resolved, candidate) {
 			return nil, fmt.Errorf("Anime-Lists fallback is ambiguous for %s ID %q", provider, id)
 		}
 		resolved = candidate
@@ -253,18 +242,6 @@ func targetProgress(targets []Target) map[int]int {
 		}
 	}
 	return out
-}
-
-func sameProgress(a, b map[int]int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for id, progress := range a {
-		if b[id] != progress {
-			return false
-		}
-	}
-	return true
 }
 
 type Client struct {
@@ -433,7 +410,7 @@ func NewClient(httpClient *http.Client) *Client {
 func (c *Client) Dataset(ctx context.Context) (Catalog, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.clock()
+	now := c.now()
 	c.await(ctx, func() bool { return c.startDue(now, false) })
 	return c.catalog(now)
 }
@@ -444,13 +421,6 @@ func (c *Client) due(s sourceState, now time.Time) bool {
 	return !fresh && !now.Before(s.retryAt)
 }
 
-func (c *Client) clock() time.Time {
-	if c.now == nil {
-		return time.Now()
-	}
-	return c.now()
-}
-
 // catalog builds the catalog from what is loaded. A dataset that never
 // loaded contributes a temporary error, so events wait for it rather than
 // being rejected for a mapping that may exist. animap is optional: without
@@ -458,17 +428,17 @@ func (c *Client) clock() time.Time {
 func (c *Client) catalog(now time.Time) (Catalog, error) {
 	var aniBridgeErr, animeListErr error
 	if c.dataset == nil {
-		aniBridgeErr = &TemporaryError{Err: errOrUnavailable(c.aniBridge.lastErr, "AniBridge mappings are not loaded")}
+		aniBridgeErr = &TemporaryError{Err: cmp.Or(c.aniBridge.lastErr, errors.New("AniBridge mappings are not loaded"))}
 	}
 	if c.animeLists == nil {
-		animeListErr = &TemporaryError{Err: errOrUnavailable(c.animeList.lastErr, "Anime-Lists mappings are not loaded")}
+		animeListErr = &TemporaryError{Err: cmp.Or(c.animeList.lastErr, errors.New("Anime-Lists mappings are not loaded"))}
 	}
 	var animap *animapIndex
 	var animapErr error
 	if c.animapURL != "" {
 		animap = c.animap
 		if animap == nil {
-			animapErr = &TemporaryError{Err: errOrUnavailable(c.animapState.lastErr, "animap mappings are not loaded")}
+			animapErr = &TemporaryError{Err: cmp.Or(c.animapState.lastErr, errors.New("animap mappings are not loaded"))}
 		}
 	}
 	if c.dataset == nil && c.animeLists == nil && animap == nil {
@@ -479,11 +449,4 @@ func (c *Client) catalog(now time.Time) (Catalog, error) {
 		aniBridgeErr: aniBridgeErr, animeListErr: animeListErr,
 		aniBridgeOld: c.aniBridge.unconfirmed(now), animeListOld: c.animeList.unconfirmed(now),
 	}, nil
-}
-
-func errOrUnavailable(err error, message string) error {
-	if err != nil {
-		return err
-	}
-	return errors.New(message)
 }

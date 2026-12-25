@@ -182,9 +182,6 @@ func rateLimitInterval(requestsPerMinute int) time.Duration {
 }
 
 func (l *rateLimiter) wait(ctx context.Context) error {
-	if l == nil {
-		return nil
-	}
 	l.mu.Lock()
 	now := time.Now()
 	ready := l.next
@@ -211,14 +208,7 @@ func (l *rateLimiter) wait(ctx context.Context) error {
 }
 
 func (l *rateLimiter) observe(header http.Header, status int) time.Duration {
-	if l == nil {
-		return 0
-	}
 	now := time.Now()
-	interval := time.Duration(0)
-	if limit, ok := nonNegativeHeaderInt(header, "X-RateLimit-Limit"); ok && limit > 0 {
-		interval = rateLimitInterval(limit)
-	}
 	remaining, hasRemaining := nonNegativeHeaderInt(header, "X-RateLimit-Remaining")
 	resetAfter, hasReset := rateLimitResetAfter(header, now)
 	retryAfter := retryAfterDelay(header, now)
@@ -233,15 +223,13 @@ func (l *rateLimiter) observe(header http.Header, status int) time.Duration {
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if limit, ok := nonNegativeHeaderInt(header, "X-RateLimit-Limit"); ok && limit > 0 {
-		l.limit = limit
-	}
 	if status == http.StatusTooManyRequests {
 		l.throttledAt = now
 		l.throttleCount++
 	}
-	if interval > 0 {
-		l.interval = interval
+	if limit, ok := nonNegativeHeaderInt(header, "X-RateLimit-Limit"); ok && limit > 0 {
+		l.limit = limit
+		l.interval = rateLimitInterval(limit)
 	} else if status == http.StatusTooManyRequests && l.interval <= 0 {
 		l.interval = rateLimitInterval(defaultRequestsPerMinute)
 	}

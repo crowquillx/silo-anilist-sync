@@ -82,9 +82,6 @@ func newShokoIndex() *shokoIndex {
 
 // hasAnime reports whether an AniDB anime has an episode in a VFS show.
 func (x *shokoIndex) hasAnime(anime string) bool {
-	if x == nil {
-		return false
-	}
 	_, ok := x.animes[anime]
 	return ok
 }
@@ -104,9 +101,6 @@ func (x *shokoIndex) isShow(ids map[string]string) bool {
 
 // episode returns the Silo episode of an AniDB episode, if exactly one has it.
 func (x *shokoIndex) episode(anime, scope string, number int) (*shokoIndexedEpisode, bool) {
-	if x == nil {
-		return nil, false
-	}
 	episode := x.episodes[shokoAniDBKey{anime, scope, number}]
 	return episode, episode != nil
 }
@@ -228,7 +222,7 @@ func indexShokoSeries(ctx context.Context, catalog shokoCatalog, series silostat
 	}
 	sort.Ints(seasons)
 	regular := make(map[int]shokoSeason)
-	vfs, sampled, renumbered := false, false, false
+	vfs, renumbered := false, false
 	var specials, all []silostate.Episode
 	for _, season := range seasons {
 		if season < 0 {
@@ -251,11 +245,10 @@ func indexShokoSeries(ctx context.Context, catalog shokoCatalog, series silostat
 			return err
 		}
 		anime := link.anime
-		if anime == "" && !vfs && !sampled {
+		if anime == "" && !vfs {
 			// The first regular season is not a VFS link: an ordinary show.
 			return nil
 		}
-		sampled = true
 		if anime == "" {
 			continue
 		}
@@ -280,7 +273,7 @@ func indexShokoSeries(ctx context.Context, catalog shokoCatalog, series silostat
 			}
 		}
 	}
-	if !vfs && len(specials) > 0 && !sampled {
+	if !vfs && len(specials) > 0 {
 		// A show of extras only is a VFS show when its first extra is a link.
 		link, err := readShokoLink(ctx, catalog, specials[0])
 		if err != nil {

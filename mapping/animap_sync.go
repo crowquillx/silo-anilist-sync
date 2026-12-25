@@ -1,7 +1,6 @@
 package mapping
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -79,7 +78,7 @@ func (c *Client) WarmAnimap(ctx context.Context) {
 	}
 	c.await(ctx, c.startAnimapLoad)
 	job := animapJob{
-		url: c.animapURL, dir: c.stateDir, client: c.httpClient, minRows: c.animapMinRows, now: c.clock,
+		url: c.animapURL, dir: c.stateDir, client: c.httpClient, minRows: c.animapMinRows, now: c.now,
 		held: c.animap != nil, heldMeta: c.animapMeta,
 	}
 	unread := c.animapLoading || job.url == ""
@@ -95,17 +94,17 @@ func (c *Client) WarmAnimap(ctx context.Context) {
 		return // reconfigured meanwhile
 	}
 	if err != nil {
-		c.animapState.failed(err, c.clock())
+		c.animapState.failed(err, c.now())
 		return
 	}
 	if index != nil {
-		c.animap, c.animapMeta, c.animapLoadedAt = index, meta, c.clock()
+		c.animap, c.animapMeta, c.animapLoadedAt = index, meta, c.now()
 	}
 	entries := 0
 	if c.animap != nil {
 		entries = len(c.animap.entries)
 	}
-	c.animapState.loaded(entries, c.clock())
+	c.animapState.loaded(entries, c.now())
 }
 
 // startAnimapLoad starts reading animap's saved copy, once, and reports
@@ -135,14 +134,14 @@ func (c *Client) loadAnimap(url, dir string) {
 		return
 	}
 	if err == nil {
-		c.animap, c.animapMeta, c.animapLoadedAt = index, meta, c.clock()
+		c.animap, c.animapMeta, c.animapLoadedAt = index, meta, c.now()
 	}
 	c.animapLoading = false
 	c.signal()
 }
 
 func (c *Client) animapDue() bool {
-	return c.animapURL != "" && c.due(c.animapState, c.clock())
+	return c.animapURL != "" && c.due(c.animapState, c.now())
 }
 
 // animapJob is one check for a new animap release, with what it needs from
@@ -217,7 +216,7 @@ func (j animapJob) fetch(ctx context.Context) (*animapIndex, animapMeta, error) 
 	if j.dir != "" {
 		// The file is already in place; a failed meta write only means the
 		// next start downloads it again.
-		_ = writeAnimapMeta(j.dir, meta)
+		_ = saveMeta(j.dir, animapMetaFile, meta)
 	}
 	return index, meta, nil
 }
@@ -356,24 +355,4 @@ func loadAnimap(dir string) (*animapIndex, animapMeta, error) {
 		return nil, animapMeta{}, errors.New("saved animap does not match its checksum")
 	}
 	return index, meta, nil
-}
-
-func writeAnimapMeta(dir string, meta animapMeta) error {
-	data, err := json.Marshal(meta)
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, "animap-meta-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := io.Copy(tmp, bytes.NewReader(data)); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), filepath.Join(dir, animapMetaFile))
 }

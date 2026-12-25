@@ -114,7 +114,7 @@ func (s *server) GetAccount(ctx context.Context, req *pluginv1.WatchSyncGetAccou
 	if err != nil {
 		return &pluginv1.WatchSyncGetAccountResponse{Fault: s.callFault(ctx, auth, credentialUserID(auth.GetCredentials()), err)}, nil
 	}
-	response := accountProto(account)
+	response := device.AccountProto(account)
 	s.recordAccount(ctx, auth.GetCapabilityId(), response, token)
 	return &pluginv1.WatchSyncGetAccountResponse{Account: response}, nil
 }
@@ -159,17 +159,7 @@ func credentialResponse(ctx context.Context, accessToken, tokenType string, expi
 	if !expiresAt.IsZero() {
 		credentials.ExpiresAt = timestamppb.New(expiresAt)
 	}
-	return &pluginv1.WatchSyncCredentialResponse{Credentials: credentials, Account: accountProto(account)}, nil
-}
-
-func accountProto(account anilist.Account) *pluginv1.WatchSyncAccount {
-	return &pluginv1.WatchSyncAccount{
-		ExternalSubject: strconv.Itoa(account.ID),
-		Username:        account.Name,
-		DisplayName:     account.Name,
-		AvatarUrl:       account.AvatarURL,
-		ProfileUrl:      account.ProfileURL,
-	}
+	return &pluginv1.WatchSyncCredentialResponse{Credentials: credentials, Account: device.AccountProto(account)}, nil
 }
 
 func applyErrorResult(eventID string, err error) *pluginv1.WatchSyncApplyResult {

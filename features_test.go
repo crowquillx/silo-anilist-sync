@@ -194,18 +194,6 @@ func TestEventsPastTheDeadlineAreDeferredAsRateLimited(t *testing.T) {
 	})
 }
 
-func TestOnlySiloCompletedFlagAppliesAStop(t *testing.T) {
-	stop := &pluginv1.WatchSyncEvent{Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP, CompletionPercent: 99}
-	behavior := watchBehavior{}
-	if appliesWatchedState(stop, behavior) {
-		t.Fatal("a stop Silo did not mark completed must not apply, whatever its position")
-	}
-	stop.Completed, stop.CompletionPercent = true, 85
-	if !appliesWatchedState(stop, behavior) {
-		t.Fatal("Silo's completed flag must apply")
-	}
-}
-
 func TestConnectionSettingsTurnSwitchesOn(t *testing.T) {
 	auth := &pluginv1.WatchSyncAuthenticatedContext{
 		ProviderConfig:     &pluginv1.WatchSyncProviderConfig{Values: map[string]string{"provider.sync_manual_watched": "false"}},

@@ -16,79 +16,25 @@ import (
 )
 
 func TestAdvanceProgressDoesNotDecrease(t *testing.T) {
-	calls := 0
-	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"data": map[string]any{"Media": map[string]any{
-				"episodes":       12,
-				"mediaListEntry": map[string]any{"id": 3, "progress": 8, "status": "CURRENT"},
-			}},
-		})
-	}))
-	defer server.Close()
-	client := NewClient("token", server.Client())
-	client.Endpoint = server.URL
+	client := entryServer(t, 12, map[string]any{"id": 3, "progress": 8, "status": "CURRENT"}, nil)
 	if err := client.AdvanceProgress(context.Background(), 1, 6); err != nil {
 		t.Fatal(err)
-	}
-	if calls != 1 {
-		t.Fatalf("calls = %d, want 1", calls)
 	}
 }
 
 func TestAdvanceProgressCompletesNewEntryAtEpisodeCount(t *testing.T) {
-	calls := 0
-	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		var body struct {
-			Variables map[string]any `json:"variables"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Fatal(err)
-		}
-		if calls == 1 {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"data": map[string]any{"Media": map[string]any{"episodes": 12, "mediaListEntry": nil}},
-			})
-			return
-		}
-		if body.Variables["progress"] != float64(12) || body.Variables["status"] != "COMPLETED" || body.Variables["mediaId"] != float64(1) {
-			t.Fatalf("mutation variables = %#v", body.Variables)
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"SaveMediaListEntry": map[string]any{"id": 1}}})
-	}))
-	defer server.Close()
-	client := NewClient("token", server.Client())
-	client.Endpoint = server.URL
+	var mutation map[string]any
+	client := entryServer(t, 12, nil, &mutation)
 	if err := client.AdvanceProgress(context.Background(), 1, 12); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 2 {
-		t.Fatalf("calls = %d, want 2", calls)
+	if mutation["progress"] != float64(12) || mutation["status"] != "COMPLETED" || mutation["mediaId"] != float64(1) {
+		t.Fatalf("mutation variables = %#v", mutation)
 	}
 }
 
 func TestAdvanceProgressIfExistingSkipsMissingEntry(t *testing.T) {
-	requests := 0
-	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		var body struct {
-			Query string `json:"query"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(body.Query, "SaveMediaListEntry") {
-			t.Fatal("missing entry must not be mutated")
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Media": map[string]any{
-			"episodes": 12, "mediaListEntry": nil,
-		}}})
-	}))
-	defer server.Close()
-	client := NewClient("token", server.Client())
-	client.Endpoint = server.URL
+	client := entryServer(t, 12, nil, nil)
 	applied, err := client.AdvanceProgressIfExisting(context.Background(), 1, 13)
 	if err != nil {
 		t.Fatal(err)
@@ -96,43 +42,17 @@ func TestAdvanceProgressIfExistingSkipsMissingEntry(t *testing.T) {
 	if applied {
 		t.Fatal("missing entry was reported as applied")
 	}
-	if requests != 1 {
-		t.Fatalf("requests = %d, want one authenticated membership lookup", requests)
-	}
 }
 
 func TestAdvanceProgressIfExistingAllowsExistingEntry(t *testing.T) {
-	requests := 0
-	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		var body struct {
-			Query     string         `json:"query"`
-			Variables map[string]any `json:"variables"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Fatal(err)
-		}
-		if requests == 1 {
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Media": map[string]any{
-				"episodes": 12, "mediaListEntry": map[string]any{"id": 77, "progress": 1, "status": "PLANNING"},
-			}}})
-			return
-		}
-		if !strings.Contains(body.Query, "SaveMediaListEntry") || body.Variables["id"] != float64(77) ||
-			body.Variables["progress"] != float64(2) || body.Variables["status"] != "CURRENT" {
-			t.Fatalf("mutation = %#v", body)
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"SaveMediaListEntry": map[string]any{"id": 77}}})
-	}))
-	defer server.Close()
-	client := NewClient("token", server.Client())
-	client.Endpoint = server.URL
+	var mutation map[string]any
+	client := entryServer(t, 12, map[string]any{"id": 77, "progress": 1, "status": "PLANNING"}, &mutation)
 	applied, err := client.AdvanceProgressIfExisting(context.Background(), 1, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !applied || requests != 2 {
-		t.Fatalf("applied = %v, requests = %d; want mutation after lookup", applied, requests)
+	if !applied || mutation["id"] != float64(77) || mutation["progress"] != float64(2) || mutation["status"] != "CURRENT" {
+		t.Fatalf("applied = %v, mutation variables = %#v", applied, mutation)
 	}
 }
 
@@ -181,13 +101,15 @@ func TestAdvanceProgressIfExistingUsesAuthenticatedAccount(t *testing.T) {
 }
 
 // entryServer answers the Media query with entry and records the variables
-// of the mutation that follows it.
+// of the mutation that follows it. The test fails without the lookup, or on
+// any request beyond the one mutation.
 func entryServer(t *testing.T, episodes any, entry map[string]any, mutation *map[string]any) *Client {
 	t.Helper()
 	calls := 0
 	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		var body struct {
+			Query     string         `json:"query"`
 			Variables map[string]any `json:"variables"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -204,10 +126,18 @@ func entryServer(t *testing.T, episodes any, entry map[string]any, mutation *map
 		if mutation == nil {
 			t.Fatalf("unexpected mutation %#v", body.Variables)
 		}
+		if calls != 2 || !strings.Contains(body.Query, "SaveMediaListEntry") {
+			t.Fatalf("request %d = %#v, want one mutation after the lookup", calls, body)
+		}
 		*mutation = body.Variables
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"SaveMediaListEntry": map[string]any{"id": 1}}})
 	}))
-	t.Cleanup(server.Close)
+	t.Cleanup(func() {
+		server.Close()
+		if calls == 0 {
+			t.Error("the entry was not looked up")
+		}
+	})
 	client := NewClient("token", server.Client())
 	client.Endpoint = server.URL
 	return client
@@ -361,20 +291,6 @@ func TestRatingFromScore(t *testing.T) {
 		if got := RatingFromScore(score); got != want {
 			t.Errorf("RatingFromScore(%v) = %d, want %d", score, got, want)
 		}
-	}
-}
-
-func TestAdvanceProgressRejectsMappingPastKnownTotal(t *testing.T) {
-	server := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Media": map[string]any{
-			"episodes": 12, "mediaListEntry": nil,
-		}}})
-	}))
-	defer server.Close()
-	client := NewClient("token", server.Client())
-	client.Endpoint = server.URL
-	if err := client.AdvanceProgress(context.Background(), 1, 13); err == nil {
-		t.Fatal("expected oversized mapped progress to fail")
 	}
 }
 

@@ -521,9 +521,8 @@ func (c *importCache) list(ctx context.Context, client *anilist.Client, userID i
 	snapshot := &listSnapshot{entries: entries, fetchedAt: time.Now().UTC()}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.dropLocked(userID)
 	c.lists[userID] = snapshot
-	delete(c.prepared, preparedSlot{userID, false})
-	delete(c.prepared, preparedSlot{userID, true})
 	c.evictLocked()
 	c.scheduleReleaseLocked()
 	return snapshot, nil

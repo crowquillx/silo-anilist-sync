@@ -2,13 +2,10 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -486,14 +483,7 @@ func TestImportBeforeAnimapsFirstLoadKeepsTheCursor(t *testing.T) {
 				time.Sleep(time.Hour)
 			}
 			synctest.Wait()
-			body := `{"version":2,"generated_at":"2026-12-07T09:10:22Z","sources":{},"attribution":{"license":"ODbL-1.0"},"anime":[` +
-				`{"anidb_id":70,"tvdb_id":700,"last":{"regular":12},"episodes":[{"kind":"regular","start":1,"end":1,"tvdb":[{"season":1,"episode":1,"episode_ids":[7001]}]}]}],` +
-				`"entries":[{"anilist_id":77,"ids":{"anidb":[70]},"parts":[{"anidb_id":70,"kind":"regular"}]}]}`
-			for name, data := range map[string]string{"animap.json": body, "animap.meta.json": fmt.Sprintf(`{"tag":"v2026.12.07","sha256":"%x"}`, sha256.Sum256([]byte(body)))} {
-				if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
+			saveAnimap(t, dir)
 			srv, _ = host.start(t, dir)
 			srv.mappings.ConfigureAnimap(mapping.DefaultAnimapURL, dir)
 			items, next, last := importAll(t, srv, entries, cursor)

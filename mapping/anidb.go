@@ -52,7 +52,6 @@ func (c Catalog) ReverseAniDB(anilistID, progress int) []AniDBSource {
 		sortAniDBSources(sources)
 		return sources
 	}
-	seen := make(map[AniDBSource]struct{})
 	var out []AniDBSource
 	c.AniBridge.sources(anilistID, func(descriptor string, ranges map[string]string) {
 		animeID, scope, ok := parseAniDBDescriptor(descriptor)
@@ -60,12 +59,7 @@ func (c Catalog) ReverseAniDB(anilistID, progress int) []AniDBSource {
 			return
 		}
 		for _, episode := range completedSourceEpisodes(ranges, progress) {
-			source := AniDBSource{AnimeID: animeID, Scope: scope, Episode: episode}
-			if _, dup := seen[source]; dup {
-				continue
-			}
-			seen[source] = struct{}{}
-			out = append(out, source)
+			out = append(out, AniDBSource{AnimeID: animeID, Scope: scope, Episode: episode})
 		}
 	})
 	sortAniDBSources(out)

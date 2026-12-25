@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -64,7 +65,6 @@ type animapIndex struct {
 	byMovie  map[int32][]int32
 
 	generatedAt time.Time
-	episodes    int // AniDB episodes the runs cover
 }
 
 type animapAnime struct {
@@ -371,7 +371,6 @@ func (x *animapIndex) compactAnime(raw animapRawAnime) (*animapAnime, error) {
 		if rawRun.TMDBMovies != nil && len(rawRun.TMDBMovies) == 0 {
 			return nil, fmt.Errorf("run %d has an empty tmdb_movies", i)
 		}
-		x.episodes += count
 		anime.runs = append(anime.runs, run)
 	}
 	return anime, nil
@@ -621,9 +620,7 @@ func (x *animapIndex) statement(ref animapRef) (uint8, []placement) {
 	switch {
 	case run == nil && !anime.listed && ref.n > anime.last[ref.kind]:
 		return tvdbUnstated, nil
-	case anime.tvdb == 0 && (run == nil || run.tvdb == tvdbUnstated):
-		return tvdbNowhere, nil // not on TheTVDB
-	case run == nil:
+	case run == nil, anime.tvdb == 0 && run.tvdb == tvdbUnstated: // the latter is not on TheTVDB
 		return tvdbNowhere, nil
 	case run.tvdb != tvdbLands:
 		return run.tvdb, nil
@@ -791,7 +788,7 @@ func (x *animapIndex) entryMovie(anilist int) int32 {
 		if !found {
 			first, found = movies, true
 		}
-		if len(movies) == 0 || !equalInt32(movies, first) {
+		if len(movies) == 0 || !slices.Equal(movies, first) {
 			agree = false
 		}
 	})
@@ -799,18 +796,6 @@ func (x *animapIndex) entryMovie(anilist int) int32 {
 		return 0
 	}
 	return first[0]
-}
-
-func equalInt32(a, b []int32) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func sortMediaSources(sources []MediaSource) {
