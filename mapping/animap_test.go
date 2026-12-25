@@ -370,3 +370,20 @@ func TestAnimapFailureFallsBackToAniBridge(t *testing.T) {
 		t.Fatalf("status = %+v", status)
 	}
 }
+
+func TestAnimapWorksWhenItCannotBeSaved(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to every directory")
+	}
+	server := newAnimapServer(t)
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	client := animapTestClient(server, dir, &now)
+	client.WarmAnimap(context.Background())
+	if status := client.Status()[0]; status.LastError != "" || status.Release != "v2026.12.07" || status.Entries != 5 {
+		t.Fatalf("status = %+v", status)
+	}
+}

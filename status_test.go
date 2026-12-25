@@ -89,6 +89,65 @@ func TestStatusRetriesAFailedLoadLater(t *testing.T) {
 	}
 }
 
+func TestStatusDoesNotReplaceASavedCopyItCouldNotRead(t *testing.T) {
+	saved, _ := json.Marshal(persistedStatus{Accounts: map[string]*accountStatus{"9": {UserID: 9, Name: "nine"}}})
+	store := &memoryStore{readErr: errors.New("host not ready"), values: map[string][]byte{statusStateKey: saved}}
+	now := time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC)
+	status := storeWith(store, func() time.Time { return now })
+	status.recordAccount(context.Background(), "anilist", anilist.Account{ID: 7, Name: "seven"}, "token")
+	status.save()
+	if got := string(store.values[statusStateKey]); got != string(saved) {
+		t.Fatalf("saved status was replaced by %s", got)
+	}
+	if status.saveTimer == nil {
+		t.Fatal("the save must be tried again")
+	}
+	store.readErr = nil
+	now = now.Add(statusLoadInterval)
+	status.save()
+	var written persistedStatus
+	if err := json.Unmarshal(store.values[statusStateKey], &written); err != nil || written.Accounts["7"] == nil || written.Accounts["9"] == nil {
+		t.Fatalf("written = %#v, err = %v; want the saved account and the new one", written, err)
+	}
+}
+
+func TestStatusKeepsSavedAccountDetailsAfterAFailedLoad(t *testing.T) {
+	ctx := context.Background()
+	store := &memoryStore{}
+	entry := func(id int) anilist.ListEntry {
+		e := anilist.ListEntry{}
+		e.Media.ID = id
+		return e
+	}
+	first := storeWith(store, time.Now)
+	for _, id := range []int{7, 8} {
+		first.recordAccount(ctx, "anilist", anilist.Account{ID: id, Name: "saved"}, "token")
+		first.recordExports(ctx, id, []exportOutcome{{item: "Alpha", status: "applied"}})
+		first.recordImport(ctx, id, importSummary{full: true, entries: 5, states: 12, unmapped: []anilist.ListEntry{entry(1), entry(2)}}, false)
+	}
+	first.save()
+
+	store.readErr = errors.New("host not ready")
+	now := time.Now()
+	second := storeWith(store, func() time.Time { return now })
+	second.recordExports(ctx, 7, []exportOutcome{{item: "Beta", status: "applied"}})
+	second.recordImport(ctx, 8, importSummary{entries: 1, unmapped: []anilist.ListEntry{entry(2), entry(3)}}, false)
+	store.readErr = nil
+	now = now.Add(statusLoadInterval)
+	second.save()
+
+	var written persistedStatus
+	if err := json.Unmarshal(store.values[statusStateKey], &written); err != nil {
+		t.Fatal(err)
+	}
+	if got := written.Accounts["7"]; got.Name != "saved" || got.Exports.Applied != 2 || got.ImportEntries != 5 || !got.ImportFull || got.UnmappedCount != 2 || len(got.UnmappedTitles) != 2 {
+		t.Fatalf("exporting account = %#v", got)
+	}
+	if got := written.Accounts["8"]; got.Name != "saved" || got.Exports.Applied != 1 || got.ImportEntries != 1 || got.ImportFull || got.UnmappedCount != 3 || len(got.UnmappedTitles) != 3 {
+		t.Fatalf("importing account = %#v", got)
+	}
+}
+
 func TestStatusStaysWithinTheInstanceStateLimit(t *testing.T) {
 	status := &statusStore{now: time.Now}
 	ctx := context.Background()
@@ -138,6 +197,74 @@ func TestIncrementalImportAddsUnmappedTitlesWithoutForgettingOthers(t *testing.T
 	_, accounts = status.snapshot(ctx)
 	if accounts[0].UnmappedCount != 1 || accounts[0].UnmappedTitles[0].MediaID != 3 {
 		t.Fatalf("a full import must replace the list: %#v", accounts[0])
+	}
+}
+
+func TestSnapshotDoesNotShareTheRescanState(t *testing.T) {
+	status := &statusStore{now: time.Now}
+	ctx := context.Background()
+	status.recordImport(ctx, 7, importSummary{full: true}, false)
+	state, _ := status.snapshot(ctx)
+	status.recordImport(ctx, 8, importSummary{full: true}, false)
+	if len(state.Rescan.Done) != 1 {
+		t.Fatalf("done = %v; a later import must not change the snapshot", state.Rescan.Done)
+	}
+}
+
+func TestIncrementalImportCountsEachUnmappedEntryOnce(t *testing.T) {
+	ctx := context.Background()
+	var unmapped []anilist.ListEntry
+	for id := 1; id <= 26; id++ {
+		e := anilist.ListEntry{}
+		e.Media.ID = id
+		unmapped = append(unmapped, e)
+	}
+	store := &memoryStore{}
+	status := storeWith(store, time.Now)
+	status.recordImport(ctx, 7, importSummary{full: true, unmapped: unmapped[:25]}, false)
+	status.save()
+	status = storeWith(store, time.Now)
+	for range 3 {
+		status.recordImport(ctx, 7, importSummary{unmapped: unmapped[22:]}, false)
+	}
+	_, accounts := status.snapshot(ctx)
+	if accounts[0].UnmappedCount != 26 || len(accounts[0].UnmappedTitles) != maxUnmappedTitles {
+		t.Fatalf("count = %d, titles = %d; want 26 and %d", accounts[0].UnmappedCount, len(accounts[0].UnmappedTitles), maxUnmappedTitles)
+	}
+}
+
+func TestIncrementalImportKeepsACountSavedWithoutIDs(t *testing.T) {
+	ctx := context.Background()
+	account := &accountStatus{UserID: 7, UnmappedCount: 25}
+	for id := 1; id <= maxUnmappedTitles; id++ {
+		account.UnmappedTitles = append(account.UnmappedTitles, unmappedTitle{MediaID: id})
+	}
+	status := &statusStore{now: time.Now, state: persistedStatus{Accounts: map[string]*accountStatus{"7": account}}}
+	entry := anilist.ListEntry{}
+	entry.Media.ID = 23
+	for range 3 {
+		status.recordImport(ctx, 7, importSummary{unmapped: []anilist.ListEntry{entry}}, false)
+	}
+	if account.UnmappedCount != 25 {
+		t.Fatalf("count = %d; want 25", account.UnmappedCount)
+	}
+}
+
+func TestStatusDropsUnmappedIDsBeforeProblemsToFitTheLimit(t *testing.T) {
+	ids := make([]int, maxStatusBytes/4)
+	for i := range ids {
+		ids[i] = 100000 + i
+	}
+	status := &statusStore{now: time.Now, state: persistedStatus{
+		Accounts: map[string]*accountStatus{"7": {UserID: 7, UnmappedCount: len(ids), UnmappedIDs: ids}},
+		Problems: []problem{{Item: "Alpha"}},
+	}}
+	var written persistedStatus
+	if err := json.Unmarshal(status.encodeLocked(), &written); err != nil || len(written.Problems) != 1 || written.Accounts["7"].UnmappedCount != len(ids) {
+		t.Fatalf("written = %#v, err = %v", written, err)
+	}
+	if len(status.state.Accounts["7"].UnmappedIDs) != len(ids) {
+		t.Fatal("encoding must not change the status in memory")
 	}
 }
 

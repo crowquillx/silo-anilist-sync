@@ -408,3 +408,10 @@ func TestFaultFromError(t *testing.T) {
 		})
 	}
 }
+
+func TestTrimmedFaultIsValidUTF8(t *testing.T) {
+	fault := faultFromError(errors.New(strings.Repeat("x", 199) + "é and more"))
+	if want := "temporary AniList request failure (" + strings.Repeat("x", 199) + "...)"; fault.GetSafeMessage() != want {
+		t.Fatalf("safe_message = %q, want %q", fault.GetSafeMessage(), want)
+	}
+}

@@ -318,13 +318,18 @@ func mapEpisode(ranges map[string]string, episode int) (int, bool, error) {
 	return 0, false, nil
 }
 
+// parseRange reads "5" as episode 5 alone, "5-8" as those four, and "5-" as
+// every episode from 5 on, for which the end is 0.
 func parseRange(value string) (int, int, error) {
 	parts := strings.SplitN(strings.TrimSpace(value), "-", 2)
 	start, err := strconv.Atoi(parts[0])
 	if err != nil || start < 1 {
 		return 0, 0, fmt.Errorf("invalid range %q", value)
 	}
-	if len(parts) == 1 || parts[1] == "" {
+	if len(parts) == 1 {
+		return start, start, nil
+	}
+	if parts[1] == "" {
 		return start, 0, nil
 	}
 	end, err := strconv.Atoi(parts[1])

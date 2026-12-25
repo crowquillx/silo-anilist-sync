@@ -342,7 +342,7 @@ func TestPageTokenFromAnotherSnapshotRestartsTheImport(t *testing.T) {
 	if err != nil || first.GetFault() != nil || !strings.HasPrefix(first.GetNextPageToken(), pageTokenPrefix) {
 		t.Fatalf("first page = %v, err = %v", first, err)
 	}
-	request.PageToken = formatPageToken(fetchedAt.Add(-time.Hour), 1)
+	request.PageToken = formatPageToken(preparedKey{snapshotAt: fetchedAt.Add(-time.Hour)}, 1)
 	stale, err := srv.ListRemoteState(context.Background(), request)
 	if err != nil || stale.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY || len(stale.GetItems()) != 0 {
 		t.Fatalf("stale page = %v, err = %v", stale, err)
@@ -406,5 +406,31 @@ func TestFullRescanRunsOncePerAccount(t *testing.T) {
 	traverse("false")
 	if !traverse("true") {
 		t.Fatal("turning the setting off and on must rescan again")
+	}
+}
+
+func TestRescanAskedForDuringAnImportWaitsForTheNext(t *testing.T) {
+	entries := []anilist.ListEntry{packedTestEntry(1, 10, "TV", 2, 100), packedTestEntry(2, 11, "TV", 2, 900)}
+	srv := &server{
+		mappings: mapping.NewClient(&http.Client{Transport: stubMappings}), status: newTestStatus(),
+		imports: seededImports(7, entries, time.Now()),
+	}
+	page := func(token string) *pluginv1.WatchSyncListRemoteStateResponse {
+		response, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
+			Context: authContext("7"), Cursor: "inc:500", PageSize: 1, PageToken: token,
+		})
+		if err != nil || response.GetFault() != nil || len(response.GetItems()) != 1 {
+			t.Fatalf("response = %v, err = %v", response, err)
+		}
+		return response
+	}
+	first := page("")
+	srv.status.requestRescan(context.Background())
+	last := page(first.GetNextPageToken())
+	if last.GetCompleteSnapshot() || last.GetNextPageToken() != "" || last.GetItems()[0].GetProviderItemKey() != "anilist:2:s1:e2" {
+		t.Fatalf("last page = %v", last)
+	}
+	if !page("").GetCompleteSnapshot() {
+		t.Fatal("the rescan was lost")
 	}
 }
