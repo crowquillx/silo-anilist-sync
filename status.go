@@ -232,14 +232,22 @@ func (s *statusStore) sortedAccountsLocked() []*accountStatus {
 	return accounts
 }
 
+// save writes the status to Silo's instance state. Until the saved copy has
+// been read it only tries again later, so that copy is not replaced by a
+// partial one.
 func (s *statusStore) save() {
-	s.mu.Lock()
+	s.lockLoaded(context.Background())
 	s.saveTimer = nil
-	data := s.encodeLocked()
 	var store instanceStore
 	if s.store != nil {
 		store = s.store()
 	}
+	if store != nil && !s.loaded {
+		s.saveTimer = time.AfterFunc(statusLoadInterval, s.save)
+		s.mu.Unlock()
+		return
+	}
+	data := s.encodeLocked()
 	s.mu.Unlock()
 	if store == nil || data == nil {
 		return

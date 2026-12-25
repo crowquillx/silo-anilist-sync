@@ -89,6 +89,28 @@ func TestStatusRetriesAFailedLoadLater(t *testing.T) {
 	}
 }
 
+func TestStatusDoesNotReplaceASavedCopyItCouldNotRead(t *testing.T) {
+	saved, _ := json.Marshal(persistedStatus{Accounts: map[string]*accountStatus{"9": {UserID: 9, Name: "nine"}}})
+	store := &memoryStore{readErr: errors.New("host not ready"), values: map[string][]byte{statusStateKey: saved}}
+	now := time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC)
+	status := storeWith(store, func() time.Time { return now })
+	status.recordAccount(context.Background(), "anilist", anilist.Account{ID: 7, Name: "seven"}, "token")
+	status.save()
+	if got := string(store.values[statusStateKey]); got != string(saved) {
+		t.Fatalf("saved status was replaced by %s", got)
+	}
+	if status.saveTimer == nil {
+		t.Fatal("the save must be tried again")
+	}
+	store.readErr = nil
+	now = now.Add(statusLoadInterval)
+	status.save()
+	var written persistedStatus
+	if err := json.Unmarshal(store.values[statusStateKey], &written); err != nil || written.Accounts["7"] == nil || written.Accounts["9"] == nil {
+		t.Fatalf("written = %#v, err = %v; want the saved account and the new one", written, err)
+	}
+}
+
 func TestStatusStaysWithinTheInstanceStateLimit(t *testing.T) {
 	status := &statusStore{now: time.Now}
 	ctx := context.Background()
