@@ -393,7 +393,11 @@ func NewClient(httpClient *http.Client) *Client {
 		}, nil
 	}}
 	client.animeList = fileSource{name: "Anime-Lists", file: "anime-list.xml", parse: func(r io.Reader) (func() int, error) {
-		dataset, err := parseAnimeLists(r)
+		data, err := io.ReadAll(r)
+		if err != nil {
+			return nil, err
+		}
+		dataset, err := parseAnimeLists(data)
 		if err != nil {
 			return nil, err
 		}

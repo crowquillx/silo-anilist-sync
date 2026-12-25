@@ -1,10 +1,9 @@
 package mapping
 
 import (
+	"bytes"
 	"encoding/xml"
-	"errors"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 )
@@ -20,6 +19,11 @@ type animeListsRule struct {
 	SourceTo   int
 	TargetFrom int
 	Explicit   bool
+}
+
+type animeListsDocument struct {
+	XMLName xml.Name          `xml:"anime-list"`
+	Entries []animeListsEntry `xml:"anime"`
 }
 
 type animeListsEntry struct {
@@ -51,46 +55,26 @@ type aniDBTarget struct {
 	Episode int
 }
 
-// parseAnimeLists reads the file one anime at a time, so neither the document
-// nor its entries are held in memory together.
-func parseAnimeLists(r io.Reader) (AnimeListsDataset, error) {
-	invalid := func(err error) (AnimeListsDataset, error) {
+func parseAnimeLists(data []byte) (AnimeListsDataset, error) {
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 {
+		return nil, fmt.Errorf("decode Anime-Lists mappings: empty document")
+	}
+	var document animeListsDocument
+	if err := xml.Unmarshal(data, &document); err != nil {
 		return nil, fmt.Errorf("decode Anime-Lists mappings: %w", err)
 	}
-	dec := xml.NewDecoder(r)
+	if document.XMLName.Local != "anime-list" {
+		return nil, fmt.Errorf("decode Anime-Lists mappings: root element must be anime-list")
+	}
+
 	dataset := make(AnimeListsDataset)
-	for inList := false; ; {
-		token, err := dec.Token()
-		if err == io.EOF {
-			return invalid(errors.New("empty document"))
-		}
-		if err != nil {
-			return invalid(err)
-		}
-		switch element := token.(type) {
-		case xml.StartElement:
-			switch {
-			case !inList && element.Name.Local != "anime-list":
-				return invalid(errors.New("root element must be anime-list"))
-			case !inList:
-				inList = true
-			case element.Name.Local != "anime":
-				if err := dec.Skip(); err != nil {
-					return invalid(err)
-				}
-			default:
-				var entry animeListsEntry
-				if err := dec.DecodeElement(&entry, &element); err != nil {
-					return invalid(err)
-				}
-				if err := dataset.addEntry(entry); err != nil {
-					return nil, err
-				}
-			}
-		case xml.EndElement: // of anime-list, as every other element is read whole
-			return dataset, nil
+	for _, entry := range document.Entries {
+		if err := dataset.addEntry(entry); err != nil {
+			return nil, err
 		}
 	}
+	return dataset, nil
 }
 
 func (d AnimeListsDataset) addEntry(entry animeListsEntry) error {
