@@ -69,104 +69,112 @@ func applyOne(t *testing.T, srv *server, event *pluginv1.WatchSyncEvent) *plugin
 }
 
 func TestFailedCompletedStopIsAppliedByLaterReconciliation(t *testing.T) {
-	var down atomic.Bool
-	down.Store(true)
-	fake := flakyAniList(t, &down)
-	srv := &server{mappings: featureMappingClient(), status: newTestStatus(), pending: pendingWith(&memoryStore{})}
+	onSimulatedTime(t, func(t *testing.T) {
+		var down atomic.Bool
+		down.Store(true)
+		fake := flakyAniList(t, &down)
+		srv := &server{mappings: featureMappingClient(), status: newTestStatus(), pending: pendingWith(&memoryStore{})}
 
-	if result := applyOne(t, srv, completedStop("history-1", 3)); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY {
-		t.Fatalf("stop during the outage = %v", result)
-	}
-	down.Store(false)
-	requests := len(fake.requests)
+		if result := applyOne(t, srv, completedStop("history-1", 3)); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY {
+			t.Fatalf("stop during the outage = %v", result)
+		}
+		down.Store(false)
+		requests := len(fake.requests)
 
-	// A mark for another history row is a manual mark, which stays out of
-	// AniList while sync_manual_watched is off.
-	if result := applyOne(t, srv, reconciledMark("history-2", 4)); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
-		t.Fatalf("unrelated mark = %v", result)
-	}
-	if len(fake.requests) != requests {
-		t.Fatalf("an unrelated manual mark made %d AniList requests", len(fake.requests)-requests)
-	}
+		// A mark for another history row is a manual mark, which stays out of
+		// AniList while sync_manual_watched is off.
+		if result := applyOne(t, srv, reconciledMark("history-2", 4)); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
+			t.Fatalf("unrelated mark = %v", result)
+		}
+		if len(fake.requests) != requests {
+			t.Fatalf("an unrelated manual mark made %d AniList requests", len(fake.requests)-requests)
+		}
 
-	if result := applyOne(t, srv, reconciledMark("history-1", 3)); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
-		t.Fatalf("retried play = %v", result)
-	}
-	mutations := fake.mutations()
-	if len(mutations) != 1 || mutations[0].Variables["progress"] != float64(3) {
-		t.Fatalf("mutations = %#v", mutations)
-	}
-	// Once applied the play is no longer pending, so the same mark sent
-	// again is an ordinary manual mark.
-	if srv.pending.has(context.Background(), "7:history-1") {
-		t.Fatal("an applied play must not stay pending")
-	}
-	if result := applyOne(t, srv, reconciledMark("history-1", 3)); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
-		t.Fatalf("mark after the play was applied = %v", result)
-	}
+		if result := applyOne(t, srv, reconciledMark("history-1", 3)); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+			t.Fatalf("retried play = %v", result)
+		}
+		mutations := fake.mutations()
+		if len(mutations) != 1 || mutations[0].Variables["progress"] != float64(3) {
+			t.Fatalf("mutations = %#v", mutations)
+		}
+		// Once applied the play is no longer pending, so the same mark sent
+		// again is an ordinary manual mark.
+		if srv.pending.has(context.Background(), "7:history-1") {
+			t.Fatal("an applied play must not stay pending")
+		}
+		if result := applyOne(t, srv, reconciledMark("history-1", 3)); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
+			t.Fatalf("mark after the play was applied = %v", result)
+		}
+	})
 }
 
 func TestPendingPlayBelongsToItsAniListAccount(t *testing.T) {
-	var down atomic.Bool
-	down.Store(true)
-	flakyAniList(t, &down)
-	srv := &server{mappings: featureMappingClient(), status: newTestStatus(), pending: pendingWith(&memoryStore{})}
-	applyOne(t, srv, completedStop("history-1", 3))
-	down.Store(false)
-	response, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{
-		Context: authContext("8"), Events: []*pluginv1.WatchSyncEvent{reconciledMark("history-1", 3)},
+	onSimulatedTime(t, func(t *testing.T) {
+		var down atomic.Bool
+		down.Store(true)
+		flakyAniList(t, &down)
+		srv := &server{mappings: featureMappingClient(), status: newTestStatus(), pending: pendingWith(&memoryStore{})}
+		applyOne(t, srv, completedStop("history-1", 3))
+		down.Store(false)
+		response, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{
+			Context: authContext("8"), Events: []*pluginv1.WatchSyncEvent{reconciledMark("history-1", 3)},
+		})
+		if err != nil || response.GetResults()[0].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
+			t.Fatalf("response = %v, err = %v", response, err)
+		}
 	})
-	if err != nil || response.GetResults()[0].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
-		t.Fatalf("response = %v, err = %v", response, err)
-	}
 }
 
 func TestAppliedCompletedStopIsNotLeftPending(t *testing.T) {
-	var down atomic.Bool
-	flakyAniList(t, &down)
-	store := &memoryStore{}
-	srv := &server{mappings: featureMappingClient(), status: newTestStatus(), pending: pendingWith(store)}
-	if result := applyOne(t, srv, completedStop("history-1", 3)); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
-		t.Fatalf("stop = %v", result)
-	}
-	if srv.pending.has(context.Background(), "7:history-1") {
-		t.Fatal("an applied stop must not stay pending")
-	}
-	var saved persistedPending
-	if err := json.Unmarshal(store.values[pendingStateKey], &saved); err != nil || len(saved.Entries) != 0 {
-		t.Fatalf("saved = %#v, err = %v", saved, err)
-	}
+	onSimulatedTime(t, func(t *testing.T) {
+		var down atomic.Bool
+		flakyAniList(t, &down)
+		store := &memoryStore{}
+		srv := &server{mappings: featureMappingClient(), status: newTestStatus(), pending: pendingWith(store)}
+		if result := applyOne(t, srv, completedStop("history-1", 3)); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+			t.Fatalf("stop = %v", result)
+		}
+		if srv.pending.has(context.Background(), "7:history-1") {
+			t.Fatal("an applied stop must not stay pending")
+		}
+		var saved persistedPending
+		if err := json.Unmarshal(store.values[pendingStateKey], &saved); err != nil || len(saved.Entries) != 0 {
+			t.Fatalf("saved = %#v, err = %v", saved, err)
+		}
 
-	// A rejection no retry can fix ends the play too.
-	unmapped := completedStop("history-2", 3)
-	unmapped.Media.SeriesExternalIds = map[string]string{"tvdb": "999"}
-	if result := applyOne(t, srv, unmapped); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED {
-		t.Fatalf("unmapped stop = %v", result)
-	}
-	if srv.pending.has(context.Background(), "7:history-2") {
-		t.Fatal("a rejected stop must not stay pending")
-	}
+		// A rejection no retry can fix ends the play too.
+		unmapped := completedStop("history-2", 3)
+		unmapped.Media.SeriesExternalIds = map[string]string{"tvdb": "999"}
+		if result := applyOne(t, srv, unmapped); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED {
+			t.Fatalf("unmapped stop = %v", result)
+		}
+		if srv.pending.has(context.Background(), "7:history-2") {
+			t.Fatal("a rejected stop must not stay pending")
+		}
+	})
 }
 
 func TestPendingPlaySurvivesAPluginRestart(t *testing.T) {
-	var down atomic.Bool
-	down.Store(true)
-	flakyAniList(t, &down)
-	store := &memoryStore{}
-	before := &server{mappings: featureMappingClient(), status: newTestStatus(), pending: pendingWith(store)}
-	if result := applyOne(t, before, completedStop("history-1", 3)); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY {
-		t.Fatalf("stop during the outage = %v", result)
-	}
-	down.Store(false)
+	onSimulatedTime(t, func(t *testing.T) {
+		var down atomic.Bool
+		down.Store(true)
+		flakyAniList(t, &down)
+		store := &memoryStore{}
+		before := &server{mappings: featureMappingClient(), status: newTestStatus(), pending: pendingWith(store)}
+		if result := applyOne(t, before, completedStop("history-1", 3)); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY {
+			t.Fatalf("stop during the outage = %v", result)
+		}
+		down.Store(false)
 
-	after := &server{mappings: featureMappingClient(), status: newTestStatus(), pending: pendingWith(store)}
-	if result := applyOne(t, after, reconciledMark("history-1", 3)); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
-		t.Fatalf("retried play after the restart = %v", result)
-	}
-	var saved persistedPending
-	if err := json.Unmarshal(store.values[pendingStateKey], &saved); err != nil || len(saved.Entries) != 0 {
-		t.Fatalf("saved = %#v, err = %v", saved, err)
-	}
+		after := &server{mappings: featureMappingClient(), status: newTestStatus(), pending: pendingWith(store)}
+		if result := applyOne(t, after, reconciledMark("history-1", 3)); result.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+			t.Fatalf("retried play after the restart = %v", result)
+		}
+		var saved persistedPending
+		if err := json.Unmarshal(store.values[pendingStateKey], &saved); err != nil || len(saved.Entries) != 0 {
+			t.Fatalf("saved = %#v, err = %v", saved, err)
+		}
+	})
 }
 
 // A stop whose batch fails before any event is tried, here because no mapping
@@ -264,41 +272,43 @@ func TestOversizedAniListResponseIsNotRetried(t *testing.T) {
 // With AniBridge not loaded nothing maps AniList entries back to Silo. The
 // import must fail for now, not report an empty list as the whole state.
 func TestImportWaitsForReverseMappings(t *testing.T) {
-	fake := &fakeAniList{}
-	fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
-		writeJSON(w, listAnswer(listEntry(1, 50, "MOVIE", "Scored Film", 1, 85)))
-	})
-	mappings := mapping.NewClient(&http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
-		status, body := http.StatusServiceUnavailable, ""
-		if req.URL.String() == mapping.DefaultAnimeListsURL {
-			status, body = http.StatusOK, `<anime-list/>`
-		}
-		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
-	})})
-	if _, err := mappings.Dataset(context.Background()); err != nil {
-		t.Fatalf("exports must keep working from Anime-Lists alone: %v", err)
-	}
-	srv := &server{mappings: mappings, status: newTestStatus()}
-	for _, kinds := range [][]pluginv1.WatchSyncRemoteStateKind{
-		nil,
-		{pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_RATING},
-	} {
-		response, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
-			Context: authContext("7"), PageSize: 10, StateKinds: kinds,
+	onSimulatedTime(t, func(t *testing.T) {
+		fake := &fakeAniList{}
+		fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
+			writeJSON(w, listAnswer(listEntry(1, 50, "MOVIE", "Scored Film", 1, 85)))
 		})
-		if err != nil {
-			t.Fatal(err)
+		mappings := mapping.NewClient(&http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+			status, body := http.StatusServiceUnavailable, ""
+			if req.URL.String() == mapping.DefaultAnimeListsURL {
+				status, body = http.StatusOK, `<anime-list/>`
+			}
+			return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+		})})
+		if _, err := mappings.Dataset(context.Background()); err != nil {
+			t.Fatalf("exports must keep working from Anime-Lists alone: %v", err)
 		}
-		if response.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY ||
-			!strings.Contains(response.GetFault().GetSafeMessage(), "mapping") ||
-			response.GetCompleteSnapshot() || response.GetNextCursor() != "" || len(response.GetWarnings()) != 0 {
-			t.Fatalf("kinds %v: response = %v", kinds, response)
+		srv := &server{mappings: mappings, status: newTestStatus()}
+		for _, kinds := range [][]pluginv1.WatchSyncRemoteStateKind{
+			nil,
+			{pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_RATING},
+		} {
+			response, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
+				Context: authContext("7"), PageSize: 10, StateKinds: kinds,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if response.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY ||
+				!strings.Contains(response.GetFault().GetSafeMessage(), "mapping") ||
+				response.GetCompleteSnapshot() || response.GetNextCursor() != "" || len(response.GetWarnings()) != 0 {
+				t.Fatalf("kinds %v: response = %v", kinds, response)
+			}
 		}
-	}
-	_, accounts := srv.status.snapshot(context.Background())
-	if len(accounts) != 1 || !accounts[0].LastImportAt.IsZero() || accounts[0].UnmappedCount != 0 {
-		t.Fatalf("a failed import must not be recorded: %#v", accounts)
-	}
+		_, accounts := srv.status.snapshot(context.Background())
+		if len(accounts) != 1 || !accounts[0].LastImportAt.IsZero() || accounts[0].UnmappedCount != 0 {
+			t.Fatalf("a failed import must not be recorded: %#v", accounts)
+		}
+	})
 }
 
 func TestUnmappedWarningFitsSiloLimit(t *testing.T) {

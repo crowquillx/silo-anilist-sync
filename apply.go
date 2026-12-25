@@ -100,7 +100,7 @@ func (s *server) applyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 		client = anilist.NewClient(auth.GetCredentials().GetAccessToken(), s.anilistHTTP)
 	}
 	shoko := s.exportShokoLookup(auth, resolveUntil)
-	batch := &exportBatch{client: client, locks: &s.entryLocks, userID: userID, onlyExisting: behavior.onlyExistingEntries}
+	batch := &exportBatch{client: client, locks: &s.entryLocks, pages: &s.pageHints, userID: userID, onlyExisting: behavior.onlyExistingEntries}
 	planned := make([]*plannedExport, len(events))
 	reachesAniList := make([]bool, len(events))
 	deferred := false

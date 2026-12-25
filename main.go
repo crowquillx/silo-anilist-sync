@@ -37,6 +37,8 @@ type server struct {
 	pending *pendingCompletions
 	// entryLocks keeps overlapping calls off each other's list entries.
 	entryLocks entryLocks
+	// pageHints remembers whether exports gain from reading anime as pages.
+	pageHints pageHints
 	// anilistHTTP sends exports. Nil uses the client every call shares, with
 	// its pacing.
 	anilistHTTP *http.Client
