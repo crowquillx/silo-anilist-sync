@@ -189,7 +189,7 @@ func TestVerificationFailuresDoNotAcknowledgeZeroStops(t *testing.T) {
 				t.Fatalf("result=%v", result)
 			}
 			// Without a time, Silo waits an hour.
-			if status == http.StatusTooManyRequests && result.GetFault().GetRetryAfter().AsDuration() != deferredRetryAfter {
+			if status == http.StatusTooManyRequests && result.GetFault().GetRetryAfter().AsDuration() != siloRetryAfter {
 				t.Fatalf("result=%v", result)
 			}
 			if strings.Contains(result.GetFault().GetSafeMessage(), "private") || strings.Contains(result.GetFault().GetSafeMessage(), "silo-secret") {

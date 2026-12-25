@@ -28,6 +28,11 @@ const (
 	// deferredRetryAfter is when Silo should send events deferred because
 	// the call ran out of time.
 	deferredRetryAfter = 30 * time.Second
+	// siloRetryAfter is the wait Silo is told instead of the real one. Silo
+	// leaves a deferred account out when a play ends, and that play is lost.
+	// The plugin's own pacing keeps to AniList's limit. Without a wait, Silo
+	// takes an hour.
+	siloRetryAfter = time.Second
 	// resolveTime is how long a call may take to check and map its events
 	// before it starts on AniList with those it has. All of that comes before
 	// the first request, so a mapping service or Silo that hangs or refuses
@@ -39,9 +44,20 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 	s.retries.useCredentials(req.GetContext().GetCapabilityId(), req.GetContext().GetCredentials())
 	response, err := s.applyEvents(ctx, req, false)
 	if err == nil {
-		s.retries.keepFailed(ctx, req, response)
+		s.retries.keepFailed(ctx, req, response) // needs the real wait
+		deferBriefly(response.GetFault())
+		for _, result := range response.GetResults() {
+			deferBriefly(result.GetFault())
+		}
 	}
 	return response, err
+}
+
+// deferBriefly shortens the wait of a rate limit that is reported to Silo.
+func deferBriefly(fault *pluginv1.WatchSyncFault) {
+	if fault.GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_RATE_LIMITED {
+		fault.RetryAfter = durationpb.New(siloRetryAfter)
+	}
 }
 
 // applyEvents applies Silo's events. retry is set when the plugin tries a
