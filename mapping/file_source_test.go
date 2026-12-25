@@ -136,14 +136,14 @@ func savedDir(t *testing.T, host *fileHost) string {
 func TestRestartUsesSavedCopyWithoutRequests(t *testing.T) {
 	host := newFileHost(t)
 	dir := savedDir(t, host)
-	client := host.client(dir, fileTestStart.Add(23*time.Hour))
+	client := host.client(dir, fileTestStart.Add(restartCheckAge-time.Minute))
 	client.LoadSaved()
 	if got := movieTarget(t, client); got != 2 {
 		t.Fatalf("target = %d", got)
 	}
 	waitForRefresh(client)
 	if host.requests.Load() != 0 {
-		t.Fatalf("requests = %d, want none within a day", host.requests.Load())
+		t.Fatalf("requests = %d, want none so soon after a check", host.requests.Load())
 	}
 	for _, status := range client.Status() {
 		if status.Entries != 1 || !status.LoadedAt.Equal(fileTestStart) || !status.CheckedAt.Equal(fileTestStart) || status.LastError != "" {
@@ -163,7 +163,9 @@ func TestDueCheckRunsBesideTheSavedCopy(t *testing.T) {
 
 	now := fileTestStart.Add(25 * time.Hour)
 	client := host.client(dir, now)
-	// The host does not answer yet, so each of these would hang if it waited.
+	client.answerWait = 20 * time.Millisecond
+	// The host does not answer yet, so each of these would hang if it waited
+	// for more than answerWait.
 	for range 5 {
 		if got := movieTarget(t, client); got != 2 {
 			t.Fatalf("target = %d", got)
@@ -182,7 +184,7 @@ func TestDueCheckRunsBesideTheSavedCopy(t *testing.T) {
 	}
 
 	// The check is saved too, so the next start asks nothing.
-	next := host.client(dir, now.Add(time.Hour))
+	next := host.client(dir, now.Add(20*time.Minute))
 	movieTarget(t, next)
 	waitForRefresh(next)
 	if host.requests.Load() != 2 {
@@ -493,6 +495,7 @@ func TestCheckedFindsWhatTheSavedCopyLacks(t *testing.T) {
 		dir := savedDir(t, host)
 		host.set(bridgeWithTitle, nil)
 		client := host.client(dir, fileTestStart.Add(age*24*time.Hour))
+		client.answerWait = 20 * time.Millisecond
 		// The check may be done before the first request, so stop it there.
 		release := make(chan struct{})
 		host.set(bridgeWithTitle, func(http.ResponseWriter, *http.Request) bool { <-release; return false })
@@ -512,61 +515,135 @@ func TestCheckedFindsWhatTheSavedCopyLacks(t *testing.T) {
 	}
 }
 
-// A download that never ends in time asks for one more try. Once a check has
-// failed, also in an earlier process, the held copy is the answer.
-func TestCheckedDoesNotWaitForEver(t *testing.T) {
+// While checks fail, a copy's "no mapping" stays open for the time Silo keeps
+// sending a play, also over restarts. Then it is final, and one good check
+// starts the count again.
+func TestCopyIsFinalAfterRepeatedFailures(t *testing.T) {
 	host := newFileHost(t)
 	dir := savedDir(t, host)
-	now := fileTestStart.Add(6 * 24 * time.Hour)
-	release := make(chan struct{})
-	host.set(bridgeWithTitle, func(w http.ResponseWriter, r *http.Request) bool {
-		<-release
-		return offline(w, r)
-	})
-	short := func() context.Context {
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		t.Cleanup(cancel)
-		return ctx
+	host.set(bridgeWithTitle, offline)
+	start := fileTestStart.Add(25 * time.Hour)
+	check := func(at time.Duration) (bool, error) {
+		return resolvesNewTitle(t, host.client(dir, start.Add(at)), context.Background())
 	}
-	client := host.client(dir, now)
 	var temporary *TemporaryError
-	if _, err := resolvesNewTitle(t, client, short()); !errors.As(err, &temporary) {
-		t.Fatalf("error while the download runs = %v, want a TemporaryError", err)
+	for hour := range time.Duration(4) {
+		if _, err := check(hour * time.Hour); !errors.As(err, &temporary) || !strings.Contains(err.Error(), "HTTP 503") {
+			t.Fatalf("hour %d: error = %v, want a TemporaryError with the cause", hour, err)
+		}
 	}
-	close(release)
-	waitForRefresh(client)
-	if catalog, err := client.Checked(context.Background()); err != nil || catalog.Unchecked() {
-		t.Fatalf("after a failed check: unchecked = %v, %v; want the held copy as the answer", catalog.Unchecked(), err)
+	for hour := time.Duration(4); hour < 7; hour++ {
+		if mapped, err := check(hour * time.Hour); mapped || err != nil {
+			t.Fatalf("hour %d: mapped = %v, %v; want the held copy as the answer", hour, mapped, err)
+		}
 	}
+	host.set(bridgeWithTitle, nil)
+	if mapped, err := check(8 * time.Hour); !mapped || err != nil {
+		t.Fatalf("host back: mapped = %v, %v", mapped, err)
+	}
+	if meta := readMeta(t, filepath.Join(dir, "anibridge.json")); meta.Checks != 0 || !meta.FailingSince.IsZero() {
+		t.Fatalf("meta after a good check = %+v", meta)
+	}
+}
 
+// Failures close together, as a busy process makes them, are not final, and
+// neither is the first failure after the server was off for weeks.
+func TestCopyIsNotFinalTooSoon(t *testing.T) {
+	host := newFileHost(t)
+	dir := savedDir(t, host)
+	host.set(bridgeWithTitle, offline)
+	now := fileTestStart.Add(25 * time.Hour)
+	client := host.client(dir, now)
+	client.now = func() time.Time { return now }
+	var temporary *TemporaryError
+	for range 6 {
+		before := host.requests.Load()
+		if _, err := client.Checked(context.Background()); !errors.As(err, &temporary) {
+			t.Fatalf("error = %v, want a TemporaryError", err)
+		}
+		if _, err := client.Checked(context.Background()); !errors.As(err, &temporary) || host.requests.Load() != before+2 {
+			t.Fatalf("within the backoff: %v after %d requests", err, host.requests.Load()-before)
+		}
+		now = client.Status()[0].RetryAt
+	}
+	if len := now.Sub(fileTestStart.Add(25 * time.Hour)); len > finalFailing {
+		t.Fatalf("the test ran over %s", len)
+	}
+	other := savedDir(t, host)
+	if _, err := host.client(other, fileTestStart.Add(30*24*time.Hour)).Checked(context.Background()); !errors.As(err, &temporary) {
+		t.Fatalf("first failure after a month: %v", err)
+	}
+}
+
+// Checks a stopped process never finished count too, so a download that
+// always outlasts the process cannot hold back a play for ever.
+func TestUnfinishedChecksCountAsFailed(t *testing.T) {
+	host := newFileHost(t)
+	dir := savedDir(t, host)
 	hang := make(chan struct{})
 	defer close(hang)
 	host.set(bridgeWithTitle, func(http.ResponseWriter, *http.Request) bool { <-hang; return true })
-	for range 2 {
-		restarted := host.client(dir, now)
-		if mapped, err := resolvesNewTitle(t, restarted, short()); mapped || err != nil {
-			t.Fatalf("after a restart: mapped = %v, %v; want the held copy as the answer", mapped, err)
+	start := fileTestStart.Add(25 * time.Hour)
+	for hour := range time.Duration(6) {
+		client := host.client(dir, start.Add(hour*time.Hour))
+		client.answerWait = time.Millisecond
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		_, err := resolvesNewTitle(t, client, ctx)
+		cancel()
+		var temporary *TemporaryError
+		if open := hour < 4; errors.As(err, &temporary) != open {
+			t.Fatalf("hour %d: error = %v, want one = %v", hour, err, open)
 		}
 	}
 }
 
-func TestSuccessfulCheckForgetsAnEarlierFailure(t *testing.T) {
+// A request waits for the host to confirm a held copy, and for the file when
+// the host sends another, so it does not use a row that file corrects.
+func TestRequestWaitsForAChangedFile(t *testing.T) {
+	host := newFileHost(t)
+	for name, tc := range map[string]struct {
+		body string
+		want int
+	}{"changed": {bridgeNew, 3}, "unchanged": {bridgeOld, 2}} {
+		dir := savedDir(t, host)
+		host.set(tc.body, func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path == "/lists" || name == "unchanged" {
+				return false
+			}
+			_, _ = w.Write([]byte(tc.body[:40]))
+			w.(http.Flusher).Flush()
+			time.Sleep(700 * time.Millisecond) // longer than answerWait below
+			_, _ = w.Write([]byte(tc.body[40:]))
+			return true
+		})
+		client := host.client(dir, fileTestStart.Add(time.Hour))
+		client.answerWait = 400 * time.Millisecond
+		if got := movieTarget(t, client); got != tc.want {
+			t.Errorf("%s: target = %d, want %d", name, got, tc.want)
+		}
+	}
+}
+
+// All requests share one wait for a host that does not answer.
+func TestSilentHostIsWaitedForOnce(t *testing.T) {
 	host := newFileHost(t)
 	dir := savedDir(t, host)
-	host.set(bridgeOld, offline)
-	client := host.client(dir, fileTestStart.Add(25*time.Hour))
-	client.LoadSaved()
-	waitForRefresh(client)
-	file := filepath.Join(dir, "anibridge.json")
-	if !readMeta(t, file).CheckFailed {
-		t.Fatal("the failed check was not saved")
+	hang := make(chan struct{})
+	defer close(hang)
+	host.set(bridgeOld, func(http.ResponseWriter, *http.Request) bool { <-hang; return true })
+	client := host.client(dir, fileTestStart.Add(time.Hour))
+	client.answerWait = 300 * time.Millisecond
+	started := time.Now()
+	movieTarget(t, client)
+	if waited := time.Since(started); waited < client.answerWait {
+		t.Fatalf("the first request waited only %s", waited)
 	}
-	host.set(bridgeOld, nil)
-	client = host.client(dir, fileTestStart.Add(26*time.Hour))
-	client.LoadSaved()
-	waitForRefresh(client)
-	if meta := readMeta(t, file); meta.CheckFailed || !meta.CheckedAt.Equal(fileTestStart.Add(26*time.Hour)) {
-		t.Fatalf("meta = %+v", meta)
+	client.mu.RLock()
+	defer client.mu.RUnlock()
+	for _, source := range []*fileSource{&client.aniBridge, &client.animeList} {
+		if !source.running || source.awaited {
+			t.Fatalf("%s: running = %v, awaited = %v", source.name, source.running, source.awaited)
+		}
 	}
 }
 

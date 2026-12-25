@@ -120,7 +120,8 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 	// Silo's cursor moves past these entries, and an incremental import does
 	// not read them again until they change. So what is read must be placed
 	// with checked mappings, not with an old copy that may lack an episode.
-	mappings := s.mappings.Dataset
+	// With nothing to place, no mappings are needed.
+	mappings := func(context.Context) (mapping.Catalog, error) { return mapping.Catalog{}, nil }
 	if slices.ContainsFunc(entries, func(entry anilist.ListEntry) bool {
 		return ratings && anilist.RatingFromScore(entry.Score) > 0 || !ratings && entry.CompletedProgress() > 0
 	}) {

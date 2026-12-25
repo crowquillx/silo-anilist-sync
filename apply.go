@@ -64,7 +64,7 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 	var client *anilist.Client
 	if needsMapping {
 		var err error
-		dataset, err = s.mappings.Dataset(ctx)
+		dataset, err = mappingsInTime(ctx, s.mappings.Dataset)
 		if err != nil {
 			return &pluginv1.WatchSyncApplyEventsResponse{Fault: faultFromError(err)}, nil
 		}
@@ -95,8 +95,8 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 		}
 		return nil
 	}
-	// unmapped are the events the held mappings do not cover while a check
-	// for newer ones is not done. They are settled after all the others.
+	// unmapped are the events the held mappings do not cover while the last
+	// check for newer ones is not done or failed. They are settled after all the others.
 	var unmapped []int
 	for i, event := range events {
 		reachesAniList := results[i] == nil && needsAniList(event, behaviors[i], verified[i])
@@ -109,7 +109,7 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 				results[i] = deferredResult(event.GetEventId())
 				continue
 			}
-			if reachesAniList && dataset.Unchecked() && !mapsEvent(ctx, dataset, event, shoko) {
+			if reachesAniList && waitsForCheck(ctx, dataset, event, shoko) {
 				unmapped = append(unmapped, i)
 				continue
 			}
@@ -120,7 +120,7 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 		}
 	}
 	if len(unmapped) > 0 {
-		dataset, err := s.checkedMappings(ctx)
+		dataset, err := mappingsInTime(ctx, s.mappings.Checked)
 		for _, i := range unmapped {
 			switch {
 			case err != nil:
@@ -197,15 +197,24 @@ func exportAllowance() time.Duration {
 // errNoTimeLeft hands back an event whose mapping arrived too late in the call.
 var errNoTimeLeft = &mapping.TemporaryError{Err: errors.New("newer mappings arrived too late in this call; the next sync sends it")}
 
-// checkedMappings waits for the running check for newer mappings, leaving
+// mappingsInTime reads the mappings, which may wait for a download, leaving
 // time for one export before the call's deadline.
-func (s *server) checkedMappings(ctx context.Context) (mapping.Catalog, error) {
+func mappingsInTime(ctx context.Context, read func(context.Context) (mapping.Catalog, error)) (mapping.Catalog, error) {
 	if deadline, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-exportAllowance()))
 		defer cancel()
 	}
-	return s.mappings.Checked(ctx)
+	return read(ctx)
+}
+
+// waitsForCheck reports whether an event is to be settled only after the check
+// for newer mappings, because the held files do not place it. An answer that
+// takes ARM does not count: ARM names an AniDB anime's AniList entry but not
+// the episode in it, which a newer file may.
+func waitsForCheck(ctx context.Context, dataset mapping.Catalog, event *pluginv1.WatchSyncEvent, shoko shokoLookup) bool {
+	return dataset.Unchecked() &&
+		!(mapsEvent(ctx, dataset.WithoutARM(), event, shoko) && mapsEvent(ctx, dataset, event, shoko))
 }
 
 // mapsEvent reports whether applying an event would not end in a rejection

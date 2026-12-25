@@ -30,6 +30,7 @@ const (
 type mappingHost struct {
 	mu       sync.Mutex
 	body     string
+	arm      string // ARM's answer, "null" when empty
 	answer   func(*http.Request) (*http.Response, error) // replaces the AniBridge answer when set
 	requests atomic.Int32
 }
@@ -54,7 +55,9 @@ func (h *mappingHost) RoundTrip(req *http.Request) (*http.Response, error) {
 			return answer(req)
 		}
 	default:
-		body = "null" // ARM's answer for an anime it does not know
+		if body = h.arm; body == "" {
+			body = "null" // for an anime ARM does not know
+		}
 	}
 	response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Etag": {strconv.Itoa(len(body))}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}
 	if req.Header.Get("If-None-Match") == response.Header.Get("Etag") {
@@ -181,7 +184,8 @@ func TestUnmappedPlayByAgeOfTheCopy(t *testing.T) {
 		status   pluginv1.WatchSyncApplyStatus
 		requests int32
 	}{
-		"fresh":  {time.Hour, applyRejected, 0},
+		"fresh":  {10 * time.Minute, applyRejected, 0},
+		"1 hour": {time.Hour, applyApplied, 2},
 		"2 days": {2 * 24 * time.Hour, applyApplied, 2},
 		"8 days": {8 * 24 * time.Hour, applyApplied, 2},
 	} {
@@ -195,7 +199,16 @@ func TestUnmappedPlayByAgeOfTheCopy(t *testing.T) {
 	}
 }
 
-func TestUnmappedPlayIsFinalWhenTheCheckFails(t *testing.T) {
+// failingFor makes the saved copies look as if checks failed since then.
+func failingFor(t *testing.T, dir string, checks int, since time.Duration) {
+	setMeta(t, dir, "checks", checks)
+	setMeta(t, dir, "failing_since", time.Now().Add(-since))
+}
+
+// One dropped download must not reject a play for good. After failures over
+// several hours the held copy decides, on Silo's fifth attempt at the latest.
+func TestUnmappedPlayWhileChecksFail(t *testing.T) {
+	alreadyWatched(t, nil)
 	for name, answer := range map[string]func(*http.Request) (*http.Response, error){
 		"unreachable": func(*http.Request) (*http.Response, error) { return nil, errors.New("connection refused") },
 		"dropped": func(req *http.Request) (*http.Response, error) {
@@ -203,12 +216,30 @@ func TestUnmappedPlayIsFinalWhenTheCheckFails(t *testing.T) {
 			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(cut), Request: req}, nil
 		},
 	} {
-		for _, age := range []time.Duration{2 * 24 * time.Hour, 8 * 24 * time.Hour} {
+		for _, age := range []time.Duration{time.Hour, 8 * 24 * time.Hour} {
 			host := &mappingHost{}
 			dir := oldCopy(t, host, age)
-			host.set(mappingsAfter, answer)
-			if result := applyPlays(t, host.start(t, dir), context.Background(), moviePlay("900"))[0]; result.GetStatus() != applyRejected {
-				t.Errorf("%s: result = %v, want a final answer from the held copy", name, result)
+			for attempt := 1; attempt <= 5; attempt++ {
+				host.set(mappingsAfter, answer)
+				if attempt > 1 {
+					failingFor(t, dir, attempt-1, time.Duration(attempt-1)*time.Hour)
+				}
+				want := applyRetry
+				if attempt == 5 {
+					want = applyRejected
+				}
+				results := applyPlays(t, host.start(t, dir), context.Background(), moviePlay("900"), unscored("500"))
+				if results[0].GetStatus() != want || results[1].GetStatus() != applyUnchanged {
+					t.Fatalf("%s, attempt %d: results = %v", name, attempt, results)
+				}
+				if want == applyRetry && results[0].GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY {
+					t.Fatalf("%s: %v would defer the connection", name, results[0])
+				}
+			}
+			failingFor(t, dir, 1, time.Hour)
+			host.set(mappingsAfter, nil)
+			if result := applyPlays(t, host.start(t, dir), context.Background(), moviePlay("900"))[0]; result.GetStatus() != applyApplied {
+				t.Fatalf("%s, then the host is back: %v", name, result)
 			}
 		}
 	}
@@ -218,8 +249,7 @@ type failingReader struct{}
 
 func (failingReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
-// While the host hangs, the play is handed back once, for itself only. A
-// later sync answers it from the held copy when a check failed meanwhile.
+// While the host hangs, the play is handed back for itself only.
 func TestUnmappedPlayWhileTheHostHangs(t *testing.T) {
 	host := &mappingHost{}
 	dir := oldCopy(t, host, 6*24*time.Hour)
@@ -234,11 +264,9 @@ func TestUnmappedPlayWhileTheHostHangs(t *testing.T) {
 	if result := call(); result.GetStatus() != applyRetry || result.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY {
 		t.Fatalf("result = %v, want a retry that does not defer the connection", result)
 	}
-	setMeta(t, dir, "check_failed", true)
-	for hour := range 3 {
-		if result := call(); result.GetStatus() != applyRejected {
-			t.Fatalf("restart %d after a failed check: %v", hour, result)
-		}
+	failingFor(t, dir, 4, 4*time.Hour)
+	if result := call(); result.GetStatus() != applyRejected {
+		t.Fatalf("after repeated failures: %v", result)
 	}
 }
 
@@ -258,31 +286,48 @@ func TestNeverMappedPlayOverRestarts(t *testing.T) {
 	}
 }
 
-func TestUnmappedShokoEpisodeWaitsForTheCheck(t *testing.T) {
-	host := &mappingHost{}
-	dir := oldCopy(t, host, 6*24*time.Hour)
-	host.set(mappingsAfter, func(*http.Request) (*http.Response, error) { return nil, errors.New("connection refused") })
-	held, err := host.start(t, dir).mappings.Checked(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	host.set(mappingsAfter, nil)
-	checked, err := host.start(t, dir).mappings.Checked(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+// ARM only guesses the episode of an anime the files do not place, so while a
+// check is open such an episode waits for the file, which corrects ARM here.
+func TestShokoEpisodeWaitsForTheCheckBeforeARM(t *testing.T) {
+	host := &mappingHost{arm: `{"anidb":7,"anilist":77}`}
 	event := episodeEvent("a", 3)
 	event.Media.MediaItemId = "item"
 	shoko := func(context.Context, string) (shokoEpisode, error) {
 		return shokoEpisode{anime: "7", season: 1, number: 3, placed: true}, nil
 	}
-	for name, catalog := range map[string]mapping.Catalog{"held": held, "checked": checked} {
-		result := &pluginv1.WatchSyncApplyResult{}
-		targets, failed := mappedEventTargets(context.Background(), catalog, event, result, shoko)
-		if maps := mapsEvent(context.Background(), catalog, event, shoko); maps != (name == "checked") {
-			t.Errorf("%s copy: maps = %v, targets = %v, %v", name, maps, targets, failed)
+	dir := oldCopy(t, host, 6*24*time.Hour)
+	refused := func(*http.Request) (*http.Response, error) { return nil, errors.New("connection refused") }
+	for name, tc := range map[string]struct {
+		answer func(*http.Request) (*http.Response, error)
+		waits  bool
+		want   int
+	}{"failing": {refused, true, 77}, "given up": {refused, false, 77}, "checked": {nil, false, 10}} {
+		dir := copyDir(t, dir)
+		if name == "given up" {
+			failingFor(t, dir, 4, 4*time.Hour)
+		}
+		host.set(mappingsAfter, tc.answer)
+		held, err := host.start(t, dir).mappings.Dataset(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waits := waitsForCheck(context.Background(), held, event, shoko); waits != tc.waits {
+			t.Errorf("%s: waits = %v", name, waits)
+		}
+		targets, failed := mappedEventTargets(context.Background(), held, event, &pluginv1.WatchSyncApplyResult{}, shoko)
+		if failed != nil || targets[tc.want] != 3 {
+			t.Errorf("%s: targets = %v, %v", name, targets, failed)
 		}
 	}
+}
+
+func copyDir(t *testing.T, from string) string {
+	t.Helper()
+	to := filepath.Join(t.TempDir(), "state")
+	if err := os.CopyFS(to, os.DirFS(from)); err != nil {
+		t.Fatal(err)
+	}
+	return to
 }
 
 func importAll(t *testing.T, srv *server, ctx context.Context, cursor string, kinds ...pluginv1.WatchSyncRemoteStateKind) (items int, last *pluginv1.WatchSyncListRemoteStateResponse) {
@@ -327,9 +372,9 @@ func TestImportPlacesEntriesWithCheckedMappings(t *testing.T) {
 		"full":                      {"", nil, 6 * 24 * time.Hour, nil, 5, 2},
 		"incremental":               {"inc:500", nil, 2 * 24 * time.Hour, nil, 5, 2},
 		"ratings":                   {"", []pluginv1.WatchSyncRemoteStateKind{rating}, 6 * 24 * time.Hour, nil, 1, 2},
-		"fresh copy":                {"", nil, time.Hour, nil, 2, 0},
+		"fresh copy":                {"", nil, 10 * time.Minute, nil, 2, 0},
 		"over a week":               {"", nil, 8 * 24 * time.Hour, nil, 5, 2},
-		"unreachable, held copy":    {"", nil, 6 * 24 * time.Hour, refused, 2, 2},
+		
 		"nothing changed, no check": {"inc:5000", nil, time.Hour, nil, 0, 0},
 	} {
 		host := &mappingHost{}
@@ -389,6 +434,32 @@ func TestImportWaitsWithoutHoldingUpOthers(t *testing.T) {
 		t.Fatalf("response = %v", response)
 	}
 	close(release)
+}
+
+// A failing check does not move the import's cursor past what the held copy
+// lacks. When checks keep failing the held copy is used.
+func TestImportWhileChecksFail(t *testing.T) {
+	fake := &fakeAniList{}
+	fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
+		writeJSON(w, listAnswer(listEntry(1, 10, "TV", "Show", 4, 0)))
+	})
+	host := &mappingHost{}
+	dir := oldCopy(t, host, 6*24*time.Hour)
+	host.set(mappingsAfter, func(*http.Request) (*http.Response, error) { return nil, errors.New("connection refused") })
+	for _, final := range []bool{false, true} {
+		if final {
+			failingFor(t, dir, 4, 4*time.Hour)
+		}
+		srv := host.start(t, dir)
+		srv.imports = newImportCache()
+		items, last := importAll(t, srv, context.Background(), "")
+		if final && (items != 2 || last.GetFault() != nil || last.GetNextCursor() == "") {
+			t.Fatalf("after repeated failures: %d items, %v", items, last)
+		}
+		if !final && (last.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY || last.GetNextCursor() != "") {
+			t.Fatalf("after one failure: %v", last)
+		}
+	}
 }
 
 func TestConfigureStartsReadingTheMappings(t *testing.T) {

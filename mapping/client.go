@@ -27,10 +27,18 @@ type Catalog struct {
 	unchecked    bool
 }
 
-// Unchecked reports whether a check for newer files was still to finish when
-// the catalog was made, so what it lacks may be in the next one. See
-// Client.Checked.
+// Unchecked reports whether a check for newer files was still to finish, or
+// had failed, when the catalog was made, so what it lacks may be in the next
+// one. See Client.Checked.
 func (c Catalog) Unchecked() bool { return c.unchecked }
+
+// WithoutARM is the catalog without the ARM fallback. While a check is not
+// done it tells an answer of the mapping files from ARM's guess for an
+// episode that a newer file may place.
+func (c Catalog) WithoutARM() Catalog {
+	c.arm = nil
+	return c
+}
 
 // Reverse resolves completed AniList progress to catalog identities.
 //
@@ -255,6 +263,7 @@ type Client struct {
 	// in memory only.
 	stateDir     string
 	stallTimeout time.Duration
+	answerWait   time.Duration
 	// stepEnded is closed and replaced when a read or download of either
 	// file, or the read of animap's saved copy, ends.
 	stepEnded chan struct{}
@@ -285,6 +294,8 @@ type sourceState struct {
 	lastErr   error
 	lastErrAt time.Time
 	retryAt   time.Time
+	// recheck makes a check due though loadedAt is not maxAge ago.
+	recheck bool
 }
 
 const (
@@ -358,7 +369,7 @@ func NewClient(httpClient *http.Client) *Client {
 	client := &Client{
 		url: DefaultURL, animeListsURL: DefaultAnimeListsURL,
 		httpClient: httpClient, maxAge: 24 * time.Hour, now: time.Now,
-		animapMinRows: animapMinRows, stallTimeout: stallTimeout,
+		animapMinRows: animapMinRows, stallTimeout: stallTimeout, answerWait: answerWait,
 		stepEnded: make(chan struct{}), readAnimap: loadAnimap,
 	}
 	client.aniBridge = fileSource{name: "AniBridge", file: "anibridge.json", parse: func(r io.Reader) (func() int, error) {
@@ -372,11 +383,7 @@ func NewClient(httpClient *http.Client) *Client {
 		}, nil
 	}}
 	client.animeList = fileSource{name: "Anime-Lists", file: "anime-list.xml", parse: func(r io.Reader) (func() int, error) {
-		data, err := io.ReadAll(r)
-		if err != nil {
-			return nil, err
-		}
-		dataset, err := parseAnimeLists(data)
+		dataset, err := parseAnimeLists(r)
 		if err != nil {
 			return nil, err
 		}
@@ -390,9 +397,10 @@ func NewClient(httpClient *http.Client) *Client {
 }
 
 // Dataset returns the mapping catalog. AniBridge and Anime-Lists are read
-// from their saved copies first and checked for a new file once a day, in the
-// background: a request waits only for a dataset it has no usable copy of,
-// and only as long as its own deadline allows. A failed download keeps the
+// from their saved copies first and checked for a new file at start and then
+// once a day, in the background. A request waits for a dataset it has no
+// usable copy of, and up to answerWait for the host to confirm a held copy or
+// else for the changed file, only as long as its own deadline allows. A failed download keeps the
 // previous copy and is not retried until its backoff passes, so an outage of
 // the mapping host does not stall every request behind a download that will
 // fail again. animap is not downloaded here: WarmAnimap keeps it current, and
@@ -407,7 +415,7 @@ func (c *Client) Dataset(ctx context.Context) (Catalog, error) {
 // due reports whether a dataset should be downloaded now.
 func (c *Client) due(s sourceState) bool {
 	now := c.clock()
-	fresh := !s.loadedAt.IsZero() && now.Sub(s.loadedAt) < c.maxAge
+	fresh := !s.recheck && !s.loadedAt.IsZero() && now.Sub(s.loadedAt) < c.maxAge
 	return !fresh && !now.Before(s.retryAt)
 }
 
@@ -439,7 +447,8 @@ func (c *Client) catalog() (Catalog, error) {
 	}
 	return Catalog{
 		AniBridge: c.dataset, AnimeLists: c.animeLists, animap: animap, arm: c.arm,
-		aniBridgeErr: aniBridgeErr, animeListErr: animeListErr, unchecked: c.checking(),
+		aniBridgeErr: aniBridgeErr, animeListErr: animeListErr, 
+		unchecked: c.checking() || c.aniBridge.undecided(c.clock()) || c.animeList.undecided(c.clock()),
 	}, nil
 }
 

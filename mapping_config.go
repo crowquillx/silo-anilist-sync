@@ -67,25 +67,40 @@ func (s *server) configureMappings(_ context.Context, entries []*pluginv1.Config
 	}
 	s.mappings.ConfigureAnimap(animapURL, pluginStateDir(pluginID))
 	s.mappings.LoadSaved()
-	s.warmOnce.Do(func() { go s.keepAnimapFresh() })
+	// Not under this call's context, which ends with it.
+	s.warmOnce.Do(func() { go s.keepAnimapFresh(context.Background()) })
 	return nil
 }
 
 // startAnimapWithoutConfigure starts the animap check with the default
 // settings when Silo has not sent the plugin's settings shortly after start.
-func (s *server) startAnimapWithoutConfigure() {
-	time.Sleep(animapConfigureWait)
-	s.warmOnce.Do(func() { go s.keepAnimapFresh() })
+func (s *server) startAnimapWithoutConfigure(ctx context.Context) {
+	if !sleep(ctx, animapConfigureWait) {
+		return
+	}
+	s.warmOnce.Do(func() { go s.keepAnimapFresh(ctx) })
 }
 
 // keepAnimapFresh checks animap at start-up and then hourly; the client
 // downloads only when its copy is a day old and the release changed.
-func (s *server) keepAnimapFresh() {
+func (s *server) keepAnimapFresh(ctx context.Context) {
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		s.mappings.WarmAnimap(ctx)
+		check, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		s.mappings.WarmAnimap(check)
 		cancel()
-		time.Sleep(animapCheckInterval)
+		if !sleep(ctx, animapCheckInterval) {
+			return
+		}
+	}
+}
+
+// sleep waits for d and reports false when ctx ends first.
+func sleep(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
 	}
 }
 

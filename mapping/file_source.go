@@ -30,6 +30,21 @@ const (
 	// itself published weekly, so a week adds no new kind of staleness. When
 	// the check fails, the old copy is used all the same.
 	maxUnchecked = 7 * 24 * time.Hour
+	// restartCheckAge is how old the last check may be when a process starts
+	// without checking again. Silo stops an idle plugin after 30 minutes and
+	// starts it for the next sync, so most starts check, which costs about
+	// 8 KB while nothing changed. A running process checks after maxAge.
+	restartCheckAge = 30 * time.Minute
+	// answerWait is how long requests wait for the host to say whether a held
+	// copy is still current. Once it answers with a changed file, they wait
+	// for that instead of using rows it may correct.
+	answerWait = 2 * time.Second
+	// A held copy's "no mapping" is not final while checks fail, until
+	// finalFailures of them failed over at least finalFailing. Silo sends a
+	// play again at each hourly sync, five times in all, so a play first sent
+	// when the failures began gets its final answer from the fifth.
+	finalFailures = 3
+	finalFailing  = 3*time.Hour + 30*time.Minute
 	// staleTemporary is the age at which a temporary file is left over from
 	// a killed process. A download still writing its file is ended sooner.
 	staleTemporary = 2 * fileTimeout
@@ -55,6 +70,9 @@ type fileSource struct {
 	// running is set while this source is read or downloaded, one step at a
 	// time.
 	running bool
+	// checking is set while the running step is a check, and awaited while
+	// requests wait for it though a copy is held, see answerWait.
+	checking, awaited bool
 }
 
 // fileMeta describes a copy. It is saved beside the file.
@@ -64,18 +82,47 @@ type fileMeta struct {
 	SHA256    string    `json:"sha256"`
 	FetchedAt time.Time `json:"fetched_at"`
 	CheckedAt time.Time `json:"checked_at"`
-	// CheckFailed is set when a check failed since CheckedAt. It is kept over
-	// restarts, so a file that never downloads in time cannot hold back the
-	// same play or import at every sync.
-	CheckFailed bool `json:"check_failed,omitempty"`
+	// Checks counts the checks started since CheckedAt, the first of them at
+	// FailingSince. They are saved before a check starts, so checks that a
+	// restart cut short count as failed too.
+	Checks       int       `json:"checks,omitempty"`
+	FailingSince time.Time `json:"failing_since,omitzero"`
+}
+
+// checkStarted notes one more check.
+func (m *fileMeta) checkStarted(now time.Time) {
+	if m.FailingSince.IsZero() || m.FailingSince.After(now) {
+		m.FailingSince = now.UTC()
+	}
+	m.Checks++
 }
 
 func (s *fileSource) held() bool { return s.meta.SHA256 != "" }
 
+// failedChecks counts the checks that failed since the last good one.
+func (s *fileSource) failedChecks() int {
+	if s.checking {
+		return s.meta.Checks - 1
+	}
+	return s.meta.Checks
+}
+
+// final reports whether the checks failed often and long enough for the held
+// copy to have the last word on what it lacks.
+func (s *fileSource) final(now time.Time) bool {
+	return s.failedChecks() >= finalFailures && now.Sub(s.meta.FailingSince) >= finalFailing
+}
+
+// undecided reports whether a newer file may hold what the held copy lacks.
+func (s *fileSource) undecided(now time.Time) bool {
+	return s.held() && (s.checking || s.failedChecks() > 0) && !s.final(now)
+}
+
 // mustWait reports whether a request should wait for the running step: it
-// has no copy, or one too old to use before a check was tried.
+// has no copy, one the host may be about to replace, or one too old to use
+// before a check was tried.
 func (s *fileSource) mustWait(now time.Time) bool {
-	return !s.held() || s.failures == 0 && !s.loadedAt.IsZero() && now.Sub(s.loadedAt) > maxUnchecked
+	return !s.held() || s.awaited || s.failures == 0 && !s.loadedAt.IsZero() && now.Sub(s.loadedAt) > maxUnchecked
 }
 
 // LoadSaved starts reading the saved AniBridge and Anime-Lists copies, and
@@ -88,11 +135,11 @@ func (c *Client) LoadSaved() {
 }
 
 // Checked returns the mapping catalog once no check is due or running, for a
-// request that would otherwise act on something an old copy lacks. A check
-// that failed leaves the held copy as the answer. When ctx ends while a file
-// is still downloading, the error is temporary: the download goes on and the
-// next try finds it. If an earlier check failed too, the held copy is used
-// instead, so nothing waits for ever.
+// request that would otherwise act on something an old copy lacks. The error
+// is temporary while the last check did not succeed, so the request is made
+// again: ctx may end during a download, which goes on for the next try. After
+// repeated failures the held copy is the answer, so nothing is retried for
+// ever.
 func (c *Client) Checked(ctx context.Context) (Catalog, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -101,9 +148,14 @@ func (c *Client) Checked(ctx context.Context) (Catalog, error) {
 		return wait || c.checking()
 	})
 	for _, source := range []*fileSource{&c.aniBridge, &c.animeList} {
-		if source.running && source.held() && !source.meta.CheckFailed {
-			return Catalog{}, &TemporaryError{Err: fmt.Errorf("a check for newer %s mappings is still running", source.name)}
+		if !source.undecided(c.clock()) {
+			continue
 		}
+		err := fmt.Errorf("a check for newer %s mappings is still running", source.name)
+		if !source.running && source.lastErr != nil {
+			err = fmt.Errorf("the last check for newer %s mappings failed: %w", source.name, source.lastErr)
+		}
+		return Catalog{}, &TemporaryError{Err: err}
 	}
 	return c.catalog()
 }
@@ -150,7 +202,11 @@ func (c *Client) startDue() (wait bool) {
 			source.running = true
 			go c.load(source, url, c.stateDir)
 		case c.due(source.sourceState):
-			source.running = true
+			source.running, source.checking = true, true
+			if source.held() {
+				source.awaited = true
+				source.meta.checkStarted(c.clock())
+			}
 			go c.refresh(source, url, c.stateDir, source.meta, source.saved)
 		}
 		source.diskTried = true
@@ -179,6 +235,7 @@ func (c *Client) load(s *fileSource, url, dir string) {
 		}
 		s.meta, s.saved = meta, true
 		s.loaded(install(), checked)
+		s.recheck = meta.Checks > 0 || c.clock().Sub(checked) >= restartCheckAge
 	}
 	s.running = false
 	c.startDue()
@@ -188,19 +245,25 @@ func (c *Client) load(s *fileSource, url, dir string) {
 // refresh checks for a new file and downloads it when there is one. It runs
 // apart from the request that found the check due, which may end before it.
 func (c *Client) refresh(s *fileSource, url, dir string, held fileMeta, saved bool) {
+	if saved {
+		// If this fails, a restart forgets this check and tries once more.
+		_ = saveMeta(dir, s.file, held)
+	}
+	silent := time.AfterFunc(c.answerWait, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		s.awaited = false
+		c.signal()
+	})
+	defer silent.Stop()
 	conditional := held
 	if dir != "" && !saved {
 		// The held copy never reached the disk. Download it again rather
 		// than ask whether it changed, so that saving it is tried again.
 		conditional.ETag = ""
 	}
-	install, meta, stored, err := c.fetch(context.Background(), s, url, dir, conditional)
-	if err != nil {
-		if saved && !held.CheckFailed {
-			held.CheckFailed = true
-			_ = saveMeta(dir, s.file, held)
-		}
-	} else {
+	install, meta, stored, err := c.fetch(context.Background(), s, url, dir, conditional, silent.Stop)
+	if err == nil {
 		if install != nil {
 			saved = stored
 		}
@@ -213,9 +276,8 @@ func (c *Client) refresh(s *fileSource, url, dir string, held fileMeta, saved bo
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	defer c.signal()
-	s.running = false
+	s.running, s.checking, s.awaited = false, false, false
 	if err != nil {
-		s.meta.CheckFailed = true
 		s.failed(err, c.clock())
 		return
 	}
@@ -228,8 +290,9 @@ func (c *Client) refresh(s *fileSource, url, dir string, held fileMeta, saved bo
 }
 
 // fetch downloads a file into dir, or returns no install when held is still
-// current. stored reports whether the file replaced the saved one.
-func (c *Client) fetch(ctx context.Context, s *fileSource, url, dir string, held fileMeta) (install func() int, meta fileMeta, stored bool, err error) {
+// current. It calls changed when the host starts to send another file. stored
+// reports whether the file replaced the saved one.
+func (c *Client) fetch(ctx context.Context, s *fileSource, url, dir string, held fileMeta, changed func() bool) (install func() int, meta fileMeta, stored bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, fileTimeout)
 	defer cancel()
 	ctx, stop := context.WithCancelCause(ctx)
@@ -260,12 +323,13 @@ func (c *Client) fetch(ctx context.Context, s *fileSource, url, dir string, held
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotModified && held.ETag != "" {
-		held.CheckedAt, held.CheckFailed = c.clock().UTC(), false
+		held.CheckedAt, held.Checks, held.FailingSince = c.clock().UTC(), 0, time.Time{}
 		return nil, held, false, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fail("download", fmt.Errorf("HTTP %d", resp.StatusCode))
 	}
+	changed()
 	body := readerFunc(func(p []byte) (int, error) {
 		n, err := resp.Body.Read(p)
 		if n > 0 {

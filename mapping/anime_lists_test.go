@@ -11,7 +11,7 @@ import (
 )
 
 func TestCatalogFallsBackThroughAnimeLists(t *testing.T) {
-	animeLists, err := parseAnimeLists([]byte(`
+	animeLists, err := parseAnimeLists(strings.NewReader(`
 <anime-list>
   <anime anidbid="23" tvdbid="76885" defaulttvdbseason="1" tmdbtv="123" tmdbseason="2"/>
 </anime-list>`))
@@ -35,7 +35,7 @@ func TestCatalogFallsBackThroughAnimeLists(t *testing.T) {
 }
 
 func TestCatalogPrefersAniBridgeDirectMapping(t *testing.T) {
-	animeLists, err := parseAnimeLists([]byte(`
+	animeLists, err := parseAnimeLists(strings.NewReader(`
 <anime-list>
   <anime anidbid="23" tvdbid="76885" defaulttvdbseason="1"/>
 </anime-list>`))
@@ -60,7 +60,7 @@ func TestCatalogPrefersAniBridgeDirectMapping(t *testing.T) {
 }
 
 func TestCatalogFallsBackWhenDirectAniBridgeMappingIsInvalid(t *testing.T) {
-	animeLists, err := parseAnimeLists([]byte(`
+	animeLists, err := parseAnimeLists(strings.NewReader(`
 <anime-list>
   <anime anidbid="23" tvdbid="76885" defaulttvdbseason="1"/>
 </anime-list>`))
@@ -101,7 +101,7 @@ func TestCatalogReportsUnavailableFallbackOnlyForDirectMiss(t *testing.T) {
 }
 
 func TestAnimeListsExplicitEpisodeMappingOverridesDefault(t *testing.T) {
-	animeLists, err := parseAnimeLists([]byte(`
+	animeLists, err := parseAnimeLists(strings.NewReader(`
 <anime-list>
   <anime anidbid="23" tvdbid="76885" defaulttvdbseason="1">
     <mapping-list>
@@ -119,7 +119,7 @@ func TestAnimeListsExplicitEpisodeMappingOverridesDefault(t *testing.T) {
 }
 
 func TestAnimeListsSupportsOffsetsAndMovies(t *testing.T) {
-	animeLists, err := parseAnimeLists([]byte(`
+	animeLists, err := parseAnimeLists(strings.NewReader(`
 <anime-list>
   <anime anidbid="23" tmdbtv="123" tmdbseason="2" tmdboffset="4"/>
   <anime anidbid="24" tmdbid="9001, 9002" imdbid="tt1234567"/>
@@ -146,7 +146,7 @@ func TestAnimeListsSupportsOffsetsAndMovies(t *testing.T) {
 }
 
 func TestAnimeListsClipsNegativeExplicitOffsets(t *testing.T) {
-	animeLists, err := parseAnimeLists([]byte(`
+	animeLists, err := parseAnimeLists(strings.NewReader(`
 <anime-list>
   <anime anidbid="23" tvdbid="100" defaulttvdbseason="1">
     <mapping-list>
@@ -164,7 +164,7 @@ func TestAnimeListsClipsNegativeExplicitOffsets(t *testing.T) {
 }
 
 func TestCatalogRejectsAmbiguousAnimeListsFallback(t *testing.T) {
-	animeLists, err := parseAnimeLists([]byte(`
+	animeLists, err := parseAnimeLists(strings.NewReader(`
 <anime-list>
   <anime anidbid="1" tvdbid="100" defaulttvdbseason="1"/>
   <anime anidbid="2" tvdbid="100" defaulttvdbseason="1"/>
@@ -187,7 +187,7 @@ func TestCatalogRejectsAmbiguousAnimeListsFallback(t *testing.T) {
 }
 
 func TestCatalogRetriesWhenAnOverlappingCandidateCannotBeChecked(t *testing.T) {
-	animeLists, err := parseAnimeLists([]byte(`
+	animeLists, err := parseAnimeLists(strings.NewReader(`
 <anime-list>
   <anime anidbid="1" tvdbid="100" defaulttvdbseason="1"/>
   <anime anidbid="2" tvdbid="100" defaulttvdbseason="1"/>
@@ -217,7 +217,7 @@ func TestCatalogRetriesWhenAnOverlappingCandidateCannotBeChecked(t *testing.T) {
 }
 
 func TestCatalogDoesNotProjectAniDBSpecialsThroughARM(t *testing.T) {
-	animeLists, err := parseAnimeLists([]byte(`
+	animeLists, err := parseAnimeLists(strings.NewReader(`
 <anime-list>
   <anime anidbid="23" tvdbid="100" defaulttvdbseason="1">
     <mapping-list>
