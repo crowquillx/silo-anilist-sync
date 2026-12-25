@@ -104,7 +104,9 @@ func syncUntilIndexed(srv *server, profile string) (*shokoIndex, int, error) {
 }
 
 func TestShokoIndexIsReadUnderSilosDefaultLimit(t *testing.T) {
-	const shows, requests = 300, 1 + 4*300
+	// The series listing, one question that finds no administrator listing
+	// here, and four reads for each show.
+	const shows, requests = 300, 2 + 4*300
 	cut := func() *http.Response {
 		response := siloResponse(http.StatusOK, "")
 		response.Body = io.NopCloser(io.MultiReader(strings.NewReader(`{"items":[`), cutBody{}))
