@@ -274,7 +274,7 @@ func transportDetail(err error) string {
 		return ""
 	}
 	if len(text) > 200 {
-		text = text[:200] + "..."
+		text = strings.ToValidUTF8(text[:200], "") + "..."
 	}
 	return " (" + text + ")"
 }

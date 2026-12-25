@@ -882,3 +882,10 @@ func seededImports(userID int, entries []anilist.ListEntry, fetchedAt time.Time)
 	cache.lists[userID] = &listSnapshot{entries: entries, fetchedAt: fetchedAt}
 	return cache
 }
+
+func TestTrimmedFaultIsValidUTF8(t *testing.T) {
+	fault := faultFromError(errors.New(strings.Repeat("x", 199) + "é and more"))
+	if want := "temporary AniList request failure (" + strings.Repeat("x", 199) + "...)"; fault.GetSafeMessage() != want {
+		t.Fatalf("safe_message = %q, want %q", fault.GetSafeMessage(), want)
+	}
+}
