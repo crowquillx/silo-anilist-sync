@@ -174,6 +174,63 @@ func TestSnapshotDoesNotShareTheRescanState(t *testing.T) {
 	}
 }
 
+func TestIncrementalImportCountsEachUnmappedEntryOnce(t *testing.T) {
+	ctx := context.Background()
+	var unmapped []anilist.ListEntry
+	for id := 1; id <= 26; id++ {
+		e := anilist.ListEntry{}
+		e.Media.ID = id
+		unmapped = append(unmapped, e)
+	}
+	store := &memoryStore{}
+	status := storeWith(store, time.Now)
+	status.recordImport(ctx, 7, importSummary{full: true, unmapped: unmapped[:25]}, false)
+	status.save()
+	status = storeWith(store, time.Now)
+	for range 3 {
+		status.recordImport(ctx, 7, importSummary{unmapped: unmapped[22:]}, false)
+	}
+	_, accounts := status.snapshot(ctx)
+	if accounts[0].UnmappedCount != 26 || len(accounts[0].UnmappedTitles) != maxUnmappedTitles {
+		t.Fatalf("count = %d, titles = %d; want 26 and %d", accounts[0].UnmappedCount, len(accounts[0].UnmappedTitles), maxUnmappedTitles)
+	}
+}
+
+func TestIncrementalImportKeepsACountSavedWithoutIDs(t *testing.T) {
+	ctx := context.Background()
+	account := &accountStatus{UserID: 7, UnmappedCount: 25}
+	for id := 1; id <= maxUnmappedTitles; id++ {
+		account.UnmappedTitles = append(account.UnmappedTitles, unmappedTitle{MediaID: id})
+	}
+	status := &statusStore{now: time.Now, state: persistedStatus{Accounts: map[string]*accountStatus{"7": account}}}
+	entry := anilist.ListEntry{}
+	entry.Media.ID = 23
+	for range 3 {
+		status.recordImport(ctx, 7, importSummary{unmapped: []anilist.ListEntry{entry}}, false)
+	}
+	if account.UnmappedCount != 25 {
+		t.Fatalf("count = %d; want 25", account.UnmappedCount)
+	}
+}
+
+func TestStatusDropsUnmappedIDsBeforeProblemsToFitTheLimit(t *testing.T) {
+	ids := make([]int, maxStatusBytes/4)
+	for i := range ids {
+		ids[i] = 100000 + i
+	}
+	status := &statusStore{now: time.Now, state: persistedStatus{
+		Accounts: map[string]*accountStatus{"7": {UserID: 7, UnmappedCount: len(ids), UnmappedIDs: ids}},
+		Problems: []problem{{Item: "Alpha"}},
+	}}
+	var written persistedStatus
+	if err := json.Unmarshal(status.encodeLocked(), &written); err != nil || len(written.Problems) != 1 || written.Accounts["7"].UnmappedCount != len(ids) {
+		t.Fatalf("written = %#v, err = %v", written, err)
+	}
+	if len(status.state.Accounts["7"].UnmappedIDs) != len(ids) {
+		t.Fatal("encoding must not change the status in memory")
+	}
+}
+
 func TestStatusPageShowsAccountsAndProblems(t *testing.T) {
 	now := time.Now()
 	status := &statusStore{now: func() time.Time { return now }}

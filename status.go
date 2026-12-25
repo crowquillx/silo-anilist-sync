@@ -74,6 +74,9 @@ type accountStatus struct {
 	ImportRatings  int             `json:"import_ratings,omitempty"`
 	UnmappedCount  int             `json:"unmapped_count,omitempty"`
 	UnmappedTitles []unmappedTitle `json:"unmapped_titles,omitempty"`
+	// UnmappedIDs holds the media IDs of unmapped entries beyond the stored
+	// titles, so that each is counted once.
+	UnmappedIDs []int `json:"unmapped_ids,omitempty"`
 
 	LastError   string    `json:"last_error,omitempty"`
 	LastErrorAt time.Time `json:"last_error_at,omitzero"`
@@ -262,6 +265,7 @@ func (s *statusStore) save() {
 // fits Silo's limit.
 func (s *statusStore) encodeLocked() []byte {
 	state := s.state
+	idsDropped, titlesDropped := false, false
 	for {
 		data, err := json.Marshal(state)
 		if err != nil {
@@ -271,25 +275,29 @@ func (s *statusStore) encodeLocked() []byte {
 			return data
 		}
 		switch {
+		case !idsDropped:
+			idsDropped = true
+			state.Accounts = trimAccounts(state.Accounts, func(a *accountStatus) { a.UnmappedIDs = nil })
 		case len(state.Problems) > 0:
 			state.Problems = state.Problems[:len(state.Problems)/2]
+		case !titlesDropped:
+			titlesDropped = true
+			state.Accounts = trimAccounts(state.Accounts, func(a *accountStatus) { a.UnmappedTitles = nil })
 		default:
-			trimmed := make(map[string]*accountStatus, len(state.Accounts))
-			dropped := false
-			for key, account := range state.Accounts {
-				copied := *account
-				if len(copied.UnmappedTitles) > 0 {
-					copied.UnmappedTitles = nil
-					dropped = true
-				}
-				trimmed[key] = &copied
-			}
-			if !dropped {
-				return nil
-			}
-			state.Accounts = trimmed
+			return nil
 		}
 	}
+}
+
+// trimAccounts returns copies of the accounts with trim applied.
+func trimAccounts(accounts map[string]*accountStatus, trim func(*accountStatus)) map[string]*accountStatus {
+	trimmed := make(map[string]*accountStatus, len(accounts))
+	for key, account := range accounts {
+		copied := *account
+		trim(&copied)
+		trimmed[key] = &copied
+	}
+	return trimmed
 }
 
 // snapshot returns a copy of the status for the page.
@@ -304,6 +312,7 @@ func (s *statusStore) snapshot(ctx context.Context) (persistedStatus, []*account
 	for i, account := range accounts {
 		copied := *account
 		copied.UnmappedTitles = append([]unmappedTitle(nil), account.UnmappedTitles...)
+		copied.UnmappedIDs = slices.Clone(account.UnmappedIDs)
 		copies[i] = &copied
 	}
 	state := s.state
@@ -444,25 +453,31 @@ func (s *statusStore) recordImport(ctx context.Context, userID int, summary impo
 		if summary.full {
 			account.UnmappedCount = len(summary.unmapped)
 			account.UnmappedTitles = nil
+			account.UnmappedIDs = nil
 		}
-		known := make(map[int]bool, len(account.UnmappedTitles))
+		known := make(map[int]bool, len(account.UnmappedTitles)+len(account.UnmappedIDs))
 		for _, title := range account.UnmappedTitles {
 			known[title.MediaID] = true
+		}
+		for _, id := range account.UnmappedIDs {
+			known[id] = true
 		}
 		for _, entry := range summary.unmapped {
 			if known[entry.Media.ID] {
 				continue
 			}
 			known[entry.Media.ID] = true
-			if !summary.full {
-				account.UnmappedCount++
-			}
 			if len(account.UnmappedTitles) < maxUnmappedTitles {
 				account.UnmappedTitles = append(account.UnmappedTitles, unmappedTitle{
 					MediaID: entry.Media.ID, Title: truncateText(entry.PreferredTitle()), Format: entry.Media.Format,
 				})
+			} else {
+				account.UnmappedIDs = append(account.UnmappedIDs, entry.Media.ID)
 			}
 		}
+		// A saved count can cover entries whose IDs were not saved, so an
+		// entry that looks new may be one of them.
+		account.UnmappedCount = max(account.UnmappedCount, len(known))
 		if summary.full && !summary.again {
 			if p.Rescan.Done == nil {
 				p.Rescan.Done = make(map[string]time.Time)
