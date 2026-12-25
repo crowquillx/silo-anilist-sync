@@ -127,12 +127,14 @@ func anyEmpty(names []string) bool {
 	return false
 }
 
-// Series lists every series the profile can see.
+// Series lists every series the profile can see, each once. Silo pages by
+// title, so a series renamed meanwhile can come on two pages.
 func (c *Client) Series(ctx context.Context) ([]Series, error) {
 	if err := c.config.Validate(); err != nil {
 		return nil, err
 	}
 	var out []Series
+	seen := make(map[string]struct{})
 	cursor := ""
 	for range maxCatalogPages {
 		query := url.Values{"source": {"query"}, "type": {"series"}, "sort": {"title"}, "limit": {"200"}, "skip_total": {"true"}}
@@ -147,9 +149,14 @@ func (c *Client) Series(ctx context.Context) ([]Series, error) {
 			return nil, err
 		}
 		for _, item := range response.Items {
-			if strings.EqualFold(strings.TrimSpace(item.Type), "series") && c.validID(item.ContentID) {
-				out = append(out, item)
+			if !strings.EqualFold(strings.TrimSpace(item.Type), "series") || !c.validID(item.ContentID) {
+				continue
 			}
+			if _, dup := seen[item.ContentID]; dup {
+				continue
+			}
+			seen[item.ContentID] = struct{}{}
+			out = append(out, item)
 		}
 		next, done, err := nextCursor(response.Page, cursor)
 		if err != nil || done {

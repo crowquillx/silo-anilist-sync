@@ -173,3 +173,17 @@ func TestFileNamesReadsHiddenNamesAsThePrimaryProfile(t *testing.T) {
 		})
 	}
 }
+
+func TestSeriesOnTwoPagesIsListedOnce(t *testing.T) {
+	client := catalogClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cursor") == "" {
+			_, _ = w.Write([]byte(`{"items":[{"content_id":"s1","type":"series"},{"content_id":"s2","type":"series"}],"page":{"next_cursor":"c2","has_more":true}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"items":[{"content_id":"s1","type":"series"},{"content_id":"s3","type":"series"}],"page":{"has_more":false}}`))
+	})
+	series, err := client.Series(context.Background())
+	if err != nil || len(series) != 3 || series[0].ContentID != "s1" || series[1].ContentID != "s2" || series[2].ContentID != "s3" {
+		t.Fatalf("series=%v err=%v", series, err)
+	}
+}

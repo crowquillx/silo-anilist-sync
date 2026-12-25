@@ -595,6 +595,23 @@ func TestIndexKeepsToTheProfilesReads(t *testing.T) {
 			t.Errorf("read %d pages for 12 series", m.pages)
 		}
 	})
+	t.Run("a series on two catalog pages", func(t *testing.T) {
+		m := newSiloModel(12, mostly("ordinary"))
+		m.answer = func(p string, _ int) *http.Response {
+			if p != "/catalog" {
+				return nil
+			}
+			items := []object{}
+			for _, s := range append(slices.Clone(m.series), m.series[0]) {
+				items = append(items, object{"content_id": s.id, "type": "series", "tvdb_id": s.id[1:]})
+			}
+			return modelJSON(object{"items": items})
+		}
+		own, listed, err := m.indexes(t, "p")
+		if err != nil || indexDiff(own, listed) != "" || m.pages == 0 {
+			t.Fatalf("err %v, %d pages, %s", err, m.pages, indexDiff(own, listed))
+		}
+	})
 	t.Run("a rejected key", func(t *testing.T) {
 		m := newSiloModel(12, mostly("vfs"))
 		m.answer = func(string, int) *http.Response { return modelStatus(http.StatusUnauthorized) }
