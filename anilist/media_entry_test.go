@@ -41,7 +41,7 @@ func (c *Client) RemoveScore(ctx context.Context, mediaID int) (bool, error) {
 	return c.changeEntry(ctx, mediaID, func(m *MediaEntry) (bool, error) { return m.RemoveScore(), nil })
 }
 
-func TestReadMediaEntriesUsesOnePageAndLeavesOutMissingAnime(t *testing.T) {
+func TestReadMediaEntriesUsesOnePageAndLeavesOutUnlistedAnime(t *testing.T) {
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
@@ -62,11 +62,11 @@ func TestReadMediaEntriesUsesOnePageAndLeavesOutMissingAnime(t *testing.T) {
 	client := NewClient("token", server.Client())
 	client.Endpoint = server.URL
 	entries, err := client.ReadMediaEntries(context.Background(), []int{1, 2, 3})
-	if err != nil || len(entries) != 2 || entries[3] != nil || requests != 1 {
+	if err != nil || len(entries) != 1 || requests != 1 {
 		t.Fatalf("entries = %v, err = %v, requests = %d", entries, err, requests)
 	}
-	if entries[1].entry != nil || entries[1].episodes != nil || entries[2].entry.ID != 20 || entries[2].entry.Progress != 4 || *entries[2].episodes != 12 {
-		t.Fatalf("entries = %+v, %+v", entries[1], entries[2])
+	if entries[2].entry.ID != 20 || entries[2].entry.Progress != 4 || entries[2].entry.Score != 70 || *entries[2].episodes != 12 {
+		t.Fatalf("entry = %+v", entries[2])
 	}
 }
 

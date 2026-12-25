@@ -533,7 +533,7 @@ func TestFailedWriteRetriesOnlyTheEventsRelyingOnIt(t *testing.T) {
 }
 
 func TestTokenRejectedMidBatchKeepsUnfinishedPlays(t *testing.T) {
-	fake := &batchAniList{episodes: map[int]int{1: 12, 2: 12}, list: map[int]*listedAnime{}}
+	fake := &batchAniList{episodes: map[int]int{1: 12, 2: 12}, list: map[int]*listedAnime{1: {id: 501, status: "CURRENT"}, 2: {id: 502, status: "CURRENT"}}}
 	fake.fail = func(n int, _ graphQLRequest) (int, string, bool) {
 		if n >= 3 {
 			return http.StatusBadRequest, "Invalid token", false

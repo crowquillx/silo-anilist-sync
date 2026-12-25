@@ -401,15 +401,11 @@ func TestOnlyExistingEntriesAppliesMixedTargets(t *testing.T) {
 			return
 		}
 		queries++
-		// The page shows anime 10 without an entry, so it is read alone too.
+		entry := map[string]any{"id": 11, "progress": 1, "status": "CURRENT"}
 		if request.Variables["id"] == float64(10) {
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Media": map[string]any{"id": 10, "episodes": 12, "mediaListEntry": nil}}})
-			return
+			entry = nil
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Page": map[string]any{"media": []any{
-			map[string]any{"id": 10, "episodes": 12, "mediaListEntry": nil},
-			map[string]any{"id": 11, "episodes": 12, "mediaListEntry": map[string]any{"id": 11, "progress": 1, "status": "CURRENT", "repeat": 0, "score": 0}},
-		}}}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Media": map[string]any{"episodes": 12, "mediaListEntry": entry}}})
 	}))
 	defer upstream.Close()
 	client := anilist.NewClient("token", upstream.Client())

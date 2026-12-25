@@ -71,7 +71,12 @@ func (b *exportBatch) apply(ctx context.Context) *pluginv1.WatchSyncFault {
 	// An event moves to its next anime only when the earlier ones succeeded,
 	// so the anime are taken in the order of an event's own ids.
 	slices.Sort(ids)
-	for chunk := range slices.Chunk(slices.Compact(ids), maxAnimePerRead) {
+	perRead := maxAnimePerRead
+	if len(b.exports) == 1 {
+		// A play on its own must not pay for a page that may show nothing.
+		perRead = 1
+	}
+	for chunk := range slices.Chunk(slices.Compact(ids), perRead) {
 		if err := b.applyAnime(ctx, chunk); err != nil {
 			return faultFromError(err)
 		}
