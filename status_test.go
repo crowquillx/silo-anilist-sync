@@ -163,6 +163,17 @@ func TestIncrementalImportAddsUnmappedTitlesWithoutForgettingOthers(t *testing.T
 	}
 }
 
+func TestSnapshotDoesNotShareTheRescanState(t *testing.T) {
+	status := &statusStore{now: time.Now}
+	ctx := context.Background()
+	status.recordImport(ctx, 7, importSummary{full: true}, false)
+	state, _ := status.snapshot(ctx)
+	status.recordImport(ctx, 8, importSummary{full: true}, false)
+	if len(state.Rescan.Done) != 1 {
+		t.Fatalf("done = %v; a later import must not change the snapshot", state.Rescan.Done)
+	}
+}
+
 func TestStatusPageShowsAccountsAndProblems(t *testing.T) {
 	now := time.Now()
 	status := &statusStore{now: func() time.Time { return now }}

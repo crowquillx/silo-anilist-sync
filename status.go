@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -307,6 +308,7 @@ func (s *statusStore) snapshot(ctx context.Context) (persistedStatus, []*account
 	}
 	state := s.state
 	state.Problems = append([]problem(nil), s.state.Problems...)
+	state.Rescan.Done = maps.Clone(s.state.Rescan.Done)
 	return state, copies
 }
 
