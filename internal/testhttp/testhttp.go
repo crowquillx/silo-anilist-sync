@@ -9,59 +9,79 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
 
 // Server stands in for httptest.Server. Its URL works with every client that
-// uses http.DefaultTransport and with Client.
+// uses http.DefaultTransport.
 type Server struct {
 	URL     string
-	handler http.Handler
 	host    string
-	closed  atomic.Bool
+	answer  http.RoundTripper
 	running sync.WaitGroup
 }
 
 var (
 	servers sync.Map // of *Server by host
 	created atomic.Int64
+	routed  = router{http.DefaultTransport}
 )
 
-func init() { http.DefaultTransport = router{http.DefaultTransport} }
+func init() { http.DefaultTransport = routed }
 
 // router hands requests for a Server to it and all others on.
 type router struct{ next http.RoundTripper }
 
 func (r router) RoundTrip(req *http.Request) (*http.Response, error) {
 	if server, ok := servers.Load(req.URL.Host); ok {
-		return server.(*Server).RoundTrip(req)
+		return server.(*Server).answer.RoundTrip(req)
+	}
+	if strings.HasSuffix(req.URL.Host, domain) {
+		return nil, errors.New("connection refused: the test server is closed")
 	}
 	return r.next.RoundTrip(req)
 }
 
+const domain = ".testhttp.invalid"
+
+// Serve gives transport, which answers all by itself, a URL of its own.
+func Serve(transport http.RoundTripper) *Server {
+	return (&Server{answer: transport}).start()
+}
+
 // NewServer starts serving handler.
 func NewServer(handler http.Handler) *Server {
-	host := fmt.Sprintf("server-%d.test", created.Add(1))
-	s := &Server{URL: "http://" + host, handler: handler, host: host}
-	servers.Store(host, s)
+	s := &Server{}
+	s.answer = handlerTransport{handler, &s.running}
+	return s.start()
+}
+
+func (s *Server) start() *Server {
+	s.host = strconv.FormatInt(created.Add(1), 10) + domain
+	s.URL = "http://" + s.host
+	servers.Store(s.host, s)
 	return s
 }
 
 // Close makes every further request fail and waits for the handlers.
 func (s *Server) Close() {
-	s.closed.Store(true)
+	servers.Delete(s.host)
 	s.running.Wait()
 }
 
 // Client returns a client without a timeout.
-func (s *Server) Client() *http.Client { return &http.Client{Transport: s} }
+func (s *Server) Client() *http.Client { return &http.Client{Transport: routed} }
+
+type handlerTransport struct {
+	handler http.Handler
+	running *sync.WaitGroup
+}
 
 // RoundTrip answers with what the handler wrote once it is done.
-func (s *Server) RoundTrip(req *http.Request) (*http.Response, error) {
-	if s.closed.Load() {
-		return nil, errors.New("connection refused: the test server is closed")
-	}
+func (h handlerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Body != nil {
 		defer req.Body.Close()
 	}
@@ -72,9 +92,9 @@ func (s *Server) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	recorder := httptest.NewRecorder()
 	done := make(chan any, 1)
-	s.running.Go(func() {
+	h.running.Go(func() {
 		defer func() { done <- recover() }()
-		s.handler.ServeHTTP(recorder, received)
+		h.handler.ServeHTTP(recorder, received)
 	})
 	select {
 	case failure := <-done:

@@ -172,6 +172,7 @@ func checkSameAnswers(t *testing.T, want Descriptors, got *Dataset) {
 }
 
 func TestDatasetAnswersLikePlainMaps(t *testing.T) {
+	t.Parallel()
 	for seed := range uint64(400) {
 		descriptors := randomDescriptors(rand.New(rand.NewPCG(seed, 1)))
 		checkSameAnswers(t, descriptors, NewDataset(descriptors))
@@ -287,21 +288,30 @@ func (padding) Read(p []byte) (int, error) {
 }
 
 func TestParseAniBridgeLimitsSize(t *testing.T) {
+	t.Parallel()
 	const start, end = `{"$meta":{"schema_version":"3.0.3"}`, `}`
 	file := func(size int64) io.Reader {
 		return io.MultiReader(strings.NewReader(start), io.LimitReader(padding{}, size-int64(len(start+end))), strings.NewReader(end))
 	}
-	if _, err := parseAniBridge(file(maxAniBridgeSize)); err != nil {
-		t.Fatalf("file at the limit: %v", err)
-	}
 	for name, body := range map[string]io.Reader{
+		"at the limit":         file(maxAniBridgeSize),
 		"one byte over":        file(maxAniBridgeSize + 1),
 		"endless":              padding{},
 		"over the limit, junk": io.MultiReader(strings.NewReader(`{bad`), padding{}),
 		"over after the end":   io.MultiReader(strings.NewReader(start+end), padding{}),
 	} {
-		if _, err := parseAniBridge(body); err == nil || !strings.Contains(err.Error(), "exceed 67108864 bytes") {
-			t.Errorf("%s: %v", name, err)
-		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := parseAniBridge(body)
+			if name == "at the limit" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "exceed 67108864 bytes") {
+				t.Error(err)
+			}
+		})
 	}
 }
