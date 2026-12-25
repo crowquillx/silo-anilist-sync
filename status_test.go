@@ -227,7 +227,7 @@ func TestStatusPageActions(t *testing.T) {
 		t.Fatalf("missing = %d", response.GetStatusCode())
 	}
 	saved, _ := srv.Handle(ctx, &pluginv1.HandleHTTPRequest{Method: "GET", Path: "/", Query: nil})
-	if !strings.Contains(string(saved.GetBody()), "No rescan was requested") && !strings.Contains(string(saved.GetBody()), "Last requested") {
+	if !strings.Contains(string(saved.GetBody()), "Last requested") {
 		t.Fatal("page lacks the rescan state")
 	}
 }

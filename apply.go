@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -410,9 +411,6 @@ func watchBehaviorFromContext(auth *pluginv1.WatchSyncAuthenticatedContext) watc
 // saved; it is ignored.
 func watchBehaviorFromConfig(config *pluginv1.WatchSyncProviderConfig) watchBehavior {
 	var behavior watchBehavior
-	if config == nil {
-		return behavior
-	}
 	behavior.syncManualWatched, _ = strconv.ParseBool(config.GetValues()["provider.sync_manual_watched"])
 	behavior.onlyExistingEntries, _ = strconv.ParseBool(config.GetValues()["provider.only_existing_entries"])
 	return behavior
@@ -567,7 +565,7 @@ func convergedMappings(ctx context.Context, dataset mapping.Catalog, ids map[str
 			continue
 		}
 		candidate := targetsMap(targets)
-		if resolved != nil && !sameTargets(resolved, candidate) {
+		if resolved != nil && !maps.Equal(resolved, candidate) {
 			return nil, fmt.Errorf("anime mappings disagree between provider IDs")
 		}
 		resolved = candidate
@@ -590,18 +588,6 @@ func targetsMap(targets []mapping.Target) map[int]int {
 		}
 	}
 	return out
-}
-
-func sameTargets(a, b map[int]int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for id, progress := range a {
-		if b[id] != progress {
-			return false
-		}
-	}
-	return true
 }
 
 // outcomeFor describes an event's result for the status page.

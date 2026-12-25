@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -394,9 +395,7 @@ func (s *statusStore) recordExports(ctx context.Context, userID int, outcomes []
 			}
 		}
 		// Newest first.
-		for i, j := 0, len(problems)-1; i < j; i, j = i+1, j-1 {
-			problems[i], problems[j] = problems[j], problems[i]
-		}
+		slices.Reverse(problems)
 		p.Problems = append(problems, p.Problems...)
 	})
 }

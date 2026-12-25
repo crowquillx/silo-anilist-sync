@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -39,12 +40,7 @@ type plannedExport struct {
 }
 
 func newPlannedExport(event *pluginv1.WatchSyncEvent, targets map[int]int) *plannedExport {
-	export := &plannedExport{event: event, targets: targets}
-	for id := range targets {
-		export.ids = append(export.ids, id)
-	}
-	slices.Sort(export.ids)
-	return export
+	return &plannedExport{event: event, targets: targets, ids: slices.Sorted(maps.Keys(targets))}
 }
 
 // exportBatch applies the events of one call, one anime after the other: it
@@ -233,12 +229,8 @@ func (b *exportBatch) applyTogether(ctx context.Context, id int, exports []*plan
 
 // lock takes the anime's lock, giving up while the call can still answer.
 func (b *exportBatch) lock(ctx context.Context, id int) (func(), error) {
-	waitCtx := ctx
-	if deadline, ok := ctx.Deadline(); ok {
-		var cancel context.CancelFunc
-		waitCtx, cancel = context.WithDeadline(ctx, deadline.Add(-timeNeeded(b.client, requestsPerEvent)))
-		defer cancel()
-	}
+	waitCtx, cancel := inTime(ctx, b.client)
+	defer cancel()
 	unlock, err := b.locks.lock(waitCtx, b.userID, id)
 	switch {
 	case err != nil && ctx.Err() == nil:

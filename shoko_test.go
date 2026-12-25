@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -111,40 +110,27 @@ func (shokoMappingTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return &http.Response{StatusCode: status, Status: http.StatusText(status), Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 }
 
-// fakeAniListWrites records the progress each AniList write saves.
-func fakeAniListWrites(t *testing.T) (*[]map[string]any, func()) {
+// serveAniListWrites answers media reads and list writes. The returned fake
+// records the writes.
+func serveAniListWrites(t *testing.T) *fakeAniList {
 	t.Helper()
-	var mu sync.Mutex
-	writes := []map[string]any{}
-	upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Query     string         `json:"query"`
-			Variables map[string]any `json:"variables"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		if strings.Contains(req.Query, "SaveMediaListEntry") {
-			mu.Lock()
-			writes = append(writes, req.Variables)
-			mu.Unlock()
+	fake := &fakeAniList{}
+	fake.serve(t, func(request graphQLRequest, w http.ResponseWriter) {
+		if strings.Contains(request.Query, "SaveMediaListEntry") {
 			_, _ = w.Write([]byte(`{"data":{"SaveMediaListEntry":{"id":1}}}`))
 			return
 		}
-		if ids, ok := req.Variables["ids"].([]any); ok {
+		if ids, ok := request.Variables["ids"].([]any); ok {
 			media := []any{}
 			for _, id := range ids {
 				media = append(media, map[string]any{"id": id, "episodes": 12, "mediaListEntry": nil})
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Page": map[string]any{"media": media}}})
+			writeJSON(w, map[string]any{"data": map[string]any{"Page": map[string]any{"media": media}}})
 			return
 		}
 		_, _ = w.Write([]byte(`{"data":{"Media":{"id":1,"episodes":12,"mediaListEntry":null}}}`))
-	}))
-	old := anilist.Endpoint
-	anilist.Endpoint = upstream.URL
-	return &writes, func() {
-		anilist.Endpoint = old
-		upstream.Close()
-	}
+	})
+	return fake
 }
 
 func verifiedContext(siloURL string) *pluginv1.WatchSyncAuthenticatedContext {
@@ -197,8 +183,7 @@ func TestVerifiedExportMapsShokoEpisodesByAniDB(t *testing.T) {
 			}
 		}))
 		defer silo.Close()
-		writes, done := fakeAniListWrites(t)
-		defer done()
+		fake := serveAniListWrites(t)
 
 		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
 		events := []*pluginv1.WatchSyncEvent{
@@ -240,8 +225,9 @@ func TestVerifiedExportMapsShokoEpisodesByAniDB(t *testing.T) {
 		// only the ordinary file uses TVDB 100 season 3, which is AniList 11.
 		// The unmapped VFS episode must not fall back to that TVDB mapping.
 		got := map[float64][]float64{}
-		for _, write := range *writes {
-			got[write["mediaId"].(float64)] = append(got[write["mediaId"].(float64)], write["progress"].(float64))
+		for _, write := range fake.mutations() {
+			mediaID := write.Variables["mediaId"].(float64)
+			got[mediaID] = append(got[mediaID], write.Variables["progress"].(float64))
 		}
 		// The repeated episode needs no write of its own.
 		if len(got[30]) != 1 || got[30][0] != 5 || len(got[31]) != 1 || got[31][0] != 2 || len(got[11]) != 1 || len(got) != 3 {
@@ -261,16 +247,15 @@ func TestVerifiedExportPlacesShokoEpisodesByTheirLinks(t *testing.T) {
 			_, _ = w.Write([]byte(`{"items":[{"file_name":"` + strings.Replace(vfsLink, "S03E05", "S03E07", 1) + `"}]}`))
 		}))
 		defer silo.Close()
-		writes, done := fakeAniListWrites(t)
-		defer done()
+		fake := serveAniListWrites(t)
 		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
 		// Silo shows AniDB 23 episode 7 as S01E19 of a TVDB order.
 		resp, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{Context: verifiedContext(silo.URL), Events: []*pluginv1.WatchSyncEvent{finishedEpisode("e", "vfs-renumbered", 1, 19)}})
 		if err != nil || resp.GetResults()[0].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
 			t.Fatalf("response=%v error=%v", resp, err)
 		}
-		if len(*writes) != 1 || (*writes)[0]["mediaId"] != float64(30) || (*writes)[0]["progress"] != float64(7) {
-			t.Fatalf("AniList writes = %v", *writes)
+		if writes := fake.mutations(); len(writes) != 1 || writes[0].Variables["mediaId"] != float64(30) || writes[0].Variables["progress"] != float64(7) {
+			t.Fatalf("AniList writes = %v", writes)
 		}
 	})
 }
@@ -281,14 +266,14 @@ func TestStandardExportDoesNotReadSilo(t *testing.T) {
 			t.Errorf("standard connection read Silo: %s", r.URL.Path)
 		}))
 		defer silo.Close()
-		writes, done := fakeAniListWrites(t)
-		defer done()
+		fake := serveAniListWrites(t)
 		auth := verifiedContext(silo.URL)
 		auth.CapabilityId = "anilist"
 		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
 		resp, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{Context: auth, Events: []*pluginv1.WatchSyncEvent{finishedEpisode("e", "vfs-regular", 3, 5)}})
-		if err != nil || resp.GetResults()[0].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED || len(*writes) != 1 || (*writes)[0]["mediaId"] != float64(11) {
-			t.Fatalf("response=%v error=%v writes=%v", resp, err, *writes)
+		writes := fake.mutations()
+		if err != nil || resp.GetResults()[0].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED || len(writes) != 1 || writes[0].Variables["mediaId"] != float64(11) {
+			t.Fatalf("response=%v error=%v writes=%v", resp, err, writes)
 		}
 	})
 }
@@ -627,13 +612,9 @@ func TestVerifiedImportFailsSafeWhenSiloCannotBeRead(t *testing.T) {
 			_, _ = w.Write([]byte("private body"))
 		}))
 		defer silo.Close()
-		upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		(&fakeAniList{}).serve(t, func(graphQLRequest, http.ResponseWriter) {
 			t.Error("AniList was read before the Shoko shows were known")
-		}))
-		defer upstream.Close()
-		old := anilist.Endpoint
-		anilist.Endpoint = upstream.URL
-		t.Cleanup(func() { anilist.Endpoint = old })
+		})
 		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
 		resp, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{Context: verifiedContext(silo.URL), PageSize: 10})
 		fault := resp.GetFault()
@@ -668,18 +649,14 @@ func TestVerifiedImportNamesShokoEpisodesByTheirOwnIDs(t *testing.T) {
 			}
 		}))
 		defer silo.Close()
-		upstream := testhttp.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
+		(&fakeAniList{}).serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
+			writeJSON(w, map[string]any{"data": map[string]any{"MediaListCollection": map[string]any{
 				"lists": []map[string]any{{"entries": []map[string]any{{
 					"id": 1, "mediaId": 30, "status": "CURRENT", "progress": 1, "updatedAt": 1756500000,
 					"media": map[string]any{"id": 30, "format": "TV", "episodes": 12, "title": map[string]any{"romaji": "Alpha"}},
 				}}}},
 			}}})
-		}))
-		defer upstream.Close()
-		old := anilist.Endpoint
-		anilist.Endpoint = upstream.URL
-		t.Cleanup(func() { anilist.Endpoint = old })
+		})
 
 		srv := &server{mappings: mapping.NewClient(&http.Client{Transport: shokoMappingTransport{}})}
 		resp, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{Context: verifiedContext(silo.URL), PageSize: 10})

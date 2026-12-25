@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -124,11 +125,9 @@ func (d AnimeListsDataset) addEntry(entry animeListsEntry) error {
 		}
 	}
 	for _, id := range splitIDs(entry.IMDbID) {
-		if id != "" {
-			d.addRule(sourceDescriptor("imdb", id, -1), animeListsRule{
-				AniDBID: aniDBID, AniDBScope: "R", SourceFrom: 1, SourceTo: 1, TargetFrom: 1,
-			})
-		}
+		d.addRule(sourceDescriptor("imdb", id, -1), animeListsRule{
+			AniDBID: aniDBID, AniDBScope: "R", SourceFrom: 1, SourceTo: 1, TargetFrom: 1,
+		})
 	}
 	return nil
 }
@@ -254,10 +253,8 @@ func (d AnimeListsDataset) Resolve(provider, id string, season, episode int) []a
 }
 
 func appendUniqueAniDBTarget(targets []aniDBTarget, candidate aniDBTarget) []aniDBTarget {
-	for _, target := range targets {
-		if target == candidate {
-			return targets
-		}
+	if slices.Contains(targets, candidate) {
+		return targets
 	}
 	return append(targets, candidate)
 }

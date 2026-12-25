@@ -77,25 +77,18 @@ func pendingKey(userID int, event *pluginv1.WatchSyncEvent) string {
 	return strconv.Itoa(userID) + ":" + historyID
 }
 
-func (p *pendingCompletions) clock() time.Time {
-	if p.now == nil {
-		return time.Now()
-	}
-	return p.now()
-}
-
 // lockLoaded locks the set, first merging the saved copy when it has not been
 // read yet. A failed read is retried later.
 func (p *pendingCompletions) lockLoaded(ctx context.Context) {
 	p.mu.Lock()
-	if p.loaded || p.store == nil || p.clock().Sub(p.lastLoadAt) < pendingLoadInterval {
+	if p.loaded || p.store == nil || p.now().Sub(p.lastLoadAt) < pendingLoadInterval {
 		return
 	}
 	store := p.store()
 	if store == nil {
 		return
 	}
-	p.lastLoadAt = p.clock()
+	p.lastLoadAt = p.now()
 	p.mu.Unlock()
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pendingStateTimeout)
 	data, found, err := store.ReadInstanceState(readCtx, pendingStateKey)
@@ -140,7 +133,7 @@ func (p *pendingCompletions) setSettledLocked(key string, at int64) {
 // pruneLocked drops what is older than pendingMaxAge, then the oldest beyond
 // each set's limit.
 func (p *pendingCompletions) pruneLocked() {
-	cutoff := p.clock().Add(-pendingMaxAge).Unix()
+	cutoff := p.now().Add(-pendingMaxAge).Unix()
 	pending := pruneOldest(p.entries, cutoff, maxPendingEntries)
 	settled := pruneOldest(p.settled, cutoff, maxSettledEntries)
 	p.dirty = p.dirty || pending || settled
@@ -179,7 +172,7 @@ func (p *pendingCompletions) add(ctx context.Context, keys []string) {
 		return
 	}
 	p.lockLoaded(ctx)
-	now := p.clock().Unix()
+	now := p.now().Unix()
 	for _, key := range keys {
 		if _, ok := p.entries[key]; ok {
 			continue
@@ -204,7 +197,7 @@ func (p *pendingCompletions) has(ctx context.Context, key string) bool {
 	p.lockLoaded(ctx)
 	defer p.mu.Unlock()
 	at, ok := p.entries[key]
-	return ok && at >= p.clock().Add(-pendingMaxAge).Unix()
+	return ok && at >= p.now().Add(-pendingMaxAge).Unix()
 }
 
 // isSettled reports whether the plugin's own retry already ended the play.
@@ -215,7 +208,7 @@ func (p *pendingCompletions) isSettled(ctx context.Context, key string) bool {
 	p.lockLoaded(ctx)
 	defer p.mu.Unlock()
 	at, ok := p.settled[key]
-	return ok && at >= p.clock().Add(-pendingMaxAge).Unix()
+	return ok && at >= p.now().Add(-pendingMaxAge).Unix()
 }
 
 // remove forgets finished plays whose outcome is final.
@@ -234,7 +227,7 @@ func (p *pendingCompletions) end(ctx context.Context, keys []string, settled boo
 	p.lockLoaded(ctx)
 	for _, key := range keys {
 		if settled {
-			p.setSettledLocked(key, p.clock().Unix())
+			p.setSettledLocked(key, p.now().Unix())
 			p.dirty = true
 		}
 		if _, ok := p.entries[key]; ok {

@@ -153,7 +153,7 @@ func (s *Service) authorized(ctx context.Context, code string, env *envelope) (*
 	return &pluginv1.WatchSyncDeviceAuthorizationServicePollResponse{
 		Status:      pluginv1.WatchSyncDeviceAuthorizationStatus_WATCH_SYNC_DEVICE_AUTHORIZATION_STATUS_AUTHORIZED,
 		Credentials: credentials,
-		Account:     accountProto(account),
+		Account:     AccountProto(account),
 	}, nil
 }
 
@@ -187,7 +187,8 @@ func normalizeCode(code string) string {
 	return strings.NewReplacer("I", "1", "L", "1", "O", "0").Replace(code)
 }
 
-func accountProto(account anilist.Account) *pluginv1.WatchSyncAccount {
+// AccountProto is an AniList account as Silo's watch sync describes it.
+func AccountProto(account anilist.Account) *pluginv1.WatchSyncAccount {
 	return &pluginv1.WatchSyncAccount{
 		ExternalSubject: strconv.Itoa(account.ID),
 		Username:        account.Name,

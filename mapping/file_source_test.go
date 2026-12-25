@@ -293,7 +293,7 @@ func readMeta(t *testing.T, file string) fileMeta {
 
 func writeMeta(t *testing.T, file string, meta fileMeta) {
 	t.Helper()
-	if err := saveMeta(filepath.Dir(file), filepath.Base(file), meta); err != nil {
+	if err := saveMeta(filepath.Dir(file), filepath.Base(file)+".meta", meta); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -754,7 +754,7 @@ func savedAnimap(t *testing.T, host *fileHost, dir string) (client *Client, rele
 	if err := os.WriteFile(filepath.Join(dir, animapFile), []byte(file), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeAnimapMeta(dir, animapMeta{Tag: "v1", SHA256: checksum([]byte(file))}); err != nil {
+	if err := saveMeta(dir, animapMetaFile, animapMeta{Tag: "v1", SHA256: checksum([]byte(file))}); err != nil {
 		t.Fatal(err)
 	}
 	client = host.client(dir, fileTestStart)

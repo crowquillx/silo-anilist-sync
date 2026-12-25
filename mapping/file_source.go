@@ -103,7 +103,7 @@ func (s *fileSource) mustWait(now time.Time) bool {
 func (c *Client) LoadSaved() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.startDue(c.clock(), false)
+	c.startDue(c.now(), false)
 }
 
 // Checked returns the mapping catalog after a check of both files, for a
@@ -120,7 +120,7 @@ func (c *Client) Checked(ctx context.Context) (Catalog, error) {
 func (c *Client) StartCheck() (checked func(context.Context) (Catalog, error)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.clock()
+	now := c.now()
 	c.startDue(now, true)
 	return func(ctx context.Context) (Catalog, error) {
 		c.mu.Lock()
@@ -202,15 +202,15 @@ func (c *Client) load(s *fileSource, url, dir string) {
 	defer c.mu.Unlock()
 	if err == nil {
 		checked := meta.CheckedAt
-		if checked.After(c.clock()) {
+		if checked.After(c.now()) {
 			checked = time.Time{} // a clock was wrong, so check now
 		}
 		s.meta, s.saved = meta, true
 		s.loaded(install(), checked)
-		s.recheck = c.clock().Sub(checked) >= confirmedFor
+		s.recheck = c.now().Sub(checked) >= confirmedFor
 	}
 	s.running = false
-	c.startDue(c.clock(), false)
+	c.startDue(c.now(), false)
 	c.signal()
 }
 
@@ -236,7 +236,7 @@ func (c *Client) refresh(s *fileSource, url, dir string, held fileMeta, saved, u
 		// Saving is best effort: the copy in memory works without it, and a
 		// file and meta that do not match are downloaded again.
 		if saved {
-			saved = saveMeta(dir, s.file, meta) == nil
+			saved = saveMeta(dir, s.file+".meta", meta) == nil
 		}
 	}
 	c.mu.Lock()
@@ -244,7 +244,7 @@ func (c *Client) refresh(s *fileSource, url, dir string, held fileMeta, saved, u
 	defer c.signal()
 	s.running, s.awaited = false, false
 	if err != nil {
-		s.failed(err, c.clock())
+		s.failed(err, c.now())
 		return
 	}
 	entries := s.entries
@@ -289,7 +289,7 @@ func (c *Client) fetch(ctx context.Context, s *fileSource, url, dir string, held
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotModified && held.ETag != "" {
-		held.CheckedAt = c.clock().UTC()
+		held.CheckedAt = c.now().UTC()
 		return nil, held, false, nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -313,7 +313,7 @@ func (c *Client) fetch(ctx context.Context, s *fileSource, url, dir string, held
 		}
 		return nil, fileMeta{}, false, err
 	}
-	now := c.clock().UTC()
+	now := c.now().UTC()
 	meta = fileMeta{URL: url, ETag: resp.Header.Get("ETag"), SHA256: sum, FetchedAt: now, CheckedAt: now}
 	return install, meta, tmp.replace() == nil, nil
 }
@@ -389,12 +389,12 @@ func (s *fileSource) readSaved(dir, url string) (func() int, fileMeta, error) {
 	return install, meta, nil
 }
 
-func saveMeta(dir, file string, meta fileMeta) error {
+func saveMeta(dir, file string, meta any) error {
 	encoded, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}
-	tmp := newTemporary(dir, file+".meta")
+	tmp := newTemporary(dir, file)
 	defer tmp.discard()
 	_, _ = tmp.Write(encoded)
 	return tmp.replace()

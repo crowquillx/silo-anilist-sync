@@ -82,7 +82,7 @@ func TestZeroStopVerifiesSiloWatchedState(t *testing.T) {
 				if tc.onlyExisting {
 					config.Values["provider.only_existing_entries"] = "true"
 				}
-				srv := &server{mappings: mapping.NewClient(&http.Client{Transport: stubMappingTransport{}})}
+				srv := &server{mappings: mapping.NewClient(&http.Client{Transport: stubMappings})}
 				resp, err := srv.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{
 					Context: &pluginv1.WatchSyncAuthenticatedContext{CapabilityId: tc.capability, ProviderConfig: config, Credentials: &pluginv1.WatchSyncCredentials{AccessToken: "anilist-secret", SecretAttributes: map[string]string{"user_id": "7", "silo.base_url": silo.URL, "silo.api_key": "silo-secret", "silo.profile_id": "profile-a"}}},
 					Events:  []*pluginv1.WatchSyncEvent{event},

@@ -15,39 +15,6 @@ func TestClientValidatesSchemaMajor(t *testing.T) {
 	}
 }
 
-func TestClientKeepsLastKnownGoodDataset(t *testing.T) {
-	calls := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/anime-list.xml" {
-			_, _ = w.Write([]byte(`<anime-list/>`))
-			return
-		}
-		calls++
-		if calls == 1 {
-			_, _ = w.Write([]byte(`{"$meta":{"schema_version":"3.0.3"},"tmdb_movie:1":{"anilist:2":{"1":"1"}}}`))
-			return
-		}
-		http.Error(w, "offline", http.StatusServiceUnavailable)
-	}))
-	defer server.Close()
-	client := NewClient(server.Client())
-	client.url = server.URL
-	client.animeListsURL = server.URL + "/anime-list.xml"
-	client.maxAge = time.Nanosecond
-	first, err := client.Dataset(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(time.Millisecond)
-	second, err := client.Dataset(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(first.AniBridge.targets("tmdb_movie:1")) == 0 || len(second.AniBridge.targets("tmdb_movie:1")) == 0 {
-		t.Fatalf("last known good mapping was not retained")
-	}
-}
-
 func TestClientColdStartFallsBackWhenAniBridgeIsOffline(t *testing.T) {
 	var armCalls int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

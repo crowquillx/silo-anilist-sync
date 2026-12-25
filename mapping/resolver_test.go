@@ -170,24 +170,3 @@ func TestMapEpisodeSkipsUnreadableRowsDeterministically(t *testing.T) {
 		t.Fatal("expected the unreadable matching target to fail")
 	}
 }
-
-func TestReverseIndexedMatchesReverse(t *testing.T) {
-	descriptors := Descriptors{
-		"tvdb_show:100:s1": {"anilist:42": {"1-12": "1-12"}, "anilist:43": {"13-24": "1-12"}},
-		"tmdb_show:55:s1":  {"anilist:42": {}},
-		"tmdb_movie:7":     {"anilist:44": {}},
-	}
-	dataset := NewDataset(descriptors)
-	for _, test := range []struct{ id, progress int }{{42, 5}, {43, 2}, {44, 1}, {45, 1}} {
-		want := descriptors.reverse(test.id, test.progress)
-		got := dataset.Reverse(test.id, test.progress)
-		if len(want) != len(got) {
-			t.Fatalf("anilist %d: indexed %#v, scan %#v", test.id, got, want)
-		}
-		for i := range want {
-			if want[i].Movie != got[i].Movie || want[i].Season != got[i].Season || want[i].Episode != got[i].Episode || len(want[i].ExternalIDs) != len(got[i].ExternalIDs) {
-				t.Fatalf("anilist %d: indexed %#v, scan %#v", test.id, got, want)
-			}
-		}
-	}
-}

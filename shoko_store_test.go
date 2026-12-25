@@ -20,6 +20,17 @@ import (
 	"github.com/crowquillx/silo-anilist-sync/silostate"
 )
 
+// writeAged writes a file last changed at modTime.
+func writeAged(t *testing.T, path string, data []byte, modTime time.Time) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, modTime, modTime); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func sampleShokoIndex(builtAt time.Time) *shokoIndex {
 	index := newShokoIndex()
 	index.builtAt = builtAt
@@ -208,13 +219,7 @@ func TestSavedShokoIndexesAreBounded(t *testing.T) {
 	now := time.Now()
 	write := func(name string, age time.Duration) {
 		t.Helper()
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(path, now.Add(-age), now.Add(-age)); err != nil {
-			t.Fatal(err)
-		}
+		writeAged(t, filepath.Join(dir, name), nil, now.Add(-age))
 	}
 	for i := range maxShokoIndexes {
 		write(shokoIndexFilePrefix+strconv.Itoa(i)+".json", time.Duration(i+1)*time.Hour)
@@ -243,23 +248,14 @@ func TestSavedShokoIndexesAreBounded(t *testing.T) {
 func TestPruningAtStartKeepsFreshIndexes(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
-	write := func(path string, age time.Duration) {
-		t.Helper()
-		if err := os.WriteFile(path, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(path, now.Add(-age), now.Add(-age)); err != nil {
-			t.Fatal(err)
-		}
-	}
 	old := filepath.Join(dir, shokoIndexFilePrefix+"old.json")
 	unfinished := filepath.Join(dir, shokoIndexFilePrefix+"new.tmp")
-	write(old, shokoIndexUsable)
-	write(unfinished, time.Minute)
+	writeAged(t, old, nil, now.Add(-shokoIndexUsable))
+	writeAged(t, unfinished, nil, now.Add(-time.Minute))
 	if err := saveShokoIndex(dir, "other", sampleShokoIndex(now), now); err != nil {
 		t.Fatal(err)
 	}
-	write(old, shokoIndexUsable)
+	writeAged(t, old, nil, now.Add(-shokoIndexUsable))
 	pruneShokoIndexes(dir, now)
 	if _, err := os.Stat(old); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the old file is still there: %v", err)
@@ -272,7 +268,7 @@ func TestPruningAtStartKeepsFreshIndexes(t *testing.T) {
 	}
 	// Without a state directory, the working directory is left alone.
 	t.Chdir(dir)
-	write(old, shokoIndexUsable)
+	writeAged(t, old, nil, now.Add(-shokoIndexUsable))
 	pruneShokoIndexes("", now)
 	if _, err := os.Stat(old); err != nil {
 		t.Error(err)
@@ -293,13 +289,7 @@ func TestStartPrunesOldIndexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := filepath.Join(dir, shokoIndexFilePrefix+"old.json")
-	if err := os.WriteFile(old, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	expired := time.Now().Add(-shokoIndexUsable)
-	if err := os.Chtimes(old, expired, expired); err != nil {
-		t.Fatal(err)
-	}
+	writeAged(t, old, nil, time.Now().Add(-shokoIndexUsable))
 	plugin := exec.Command(os.Args[0], "-test.run=^TestStartPrunesOldIndexes$")
 	plugin.Env = append(os.Environ(), "TEST_RUN_PLUGIN=1", "SILO_PLUGIN_CACHE_DIR="+cache,
 		"PLUGIN_UNIX_SOCKET_DIR="+cache, sdkruntime.MagicCookieKey+"="+sdkruntime.MagicCookieValue)
@@ -332,12 +322,7 @@ func TestSavingAndPruningTakeTurns(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := shokoIndexPath(dir, "key")
-			if err := os.WriteFile(path, []byte("expired"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chtimes(path, now.Add(-shokoIndexUsable), now.Add(-shokoIndexUsable)); err != nil {
-				t.Fatal(err)
-			}
+			writeAged(t, path, []byte("expired"), now.Add(-shokoIndexUsable))
 			shokoFilesMu.Lock()
 			done := make(chan error, 1)
 			go func() { done <- run(dir) }()

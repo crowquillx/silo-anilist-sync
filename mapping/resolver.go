@@ -2,6 +2,8 @@ package mapping
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -123,31 +125,30 @@ func completedSourceEpisodes(ranges map[string]string, progress int) []int {
 			seen[sourceStart+offset] = struct{}{}
 		}
 	}
-	episodes := make([]int, 0, len(seen))
-	for episode := range seen {
-		episodes = append(episodes, episode)
-	}
-	sort.Ints(episodes)
-	return episodes
+	return slices.Sorted(maps.Keys(seen))
 }
 
 // parseProjection accepts a zero ratio: the dataset uses "range|0" to mark
-// source episodes that contribute no target progress.
+// source episodes that contribute no target progress. Its range is not read.
 func parseProjection(spec string) (int, int, int, error) {
 	parts := strings.SplitN(spec, "|", 2)
-	if strings.Contains(parts[0], ",") {
-		return 0, 0, 0, fmt.Errorf("non-contiguous target range %q is not reversible", spec)
-	}
-	start, end, err := parseRange(parts[0])
-	if err != nil {
-		return 0, 0, 0, err
-	}
 	ratio := 1
 	if len(parts) == 2 {
+		var err error
 		ratio, err = strconv.Atoi(parts[1])
 		if err != nil {
 			return 0, 0, 0, fmt.Errorf("invalid target ratio %q", spec)
 		}
+		if ratio == 0 {
+			return 0, 0, 0, nil
+		}
+	}
+	if strings.Contains(parts[0], ",") {
+		return 0, 0, 0, fmt.Errorf("non-contiguous target range %q is not representable as AniList progress", spec)
+	}
+	start, end, err := parseRange(parts[0])
+	if err != nil {
+		return 0, 0, 0, err
 	}
 	return start, end, ratio, nil
 }
@@ -230,12 +231,7 @@ func sourceProviderPriority(provider string, movie bool) int {
 	if movie {
 		order = []string{"tmdb", "imdb", "tvdb"}
 	}
-	for index, candidate := range order {
-		if provider == candidate {
-			return index
-		}
-	}
-	return len(order)
+	return slices.Index(order, provider)
 }
 
 func (d *Dataset) Resolve(provider, id string, season, episode int) ([]Target, error) {
@@ -247,8 +243,6 @@ func (d *Dataset) Resolve(provider, id string, season, episode int) ([]Target, e
 }
 
 func (d *Dataset) resolveAniDB(id, scope string, episode int) ([]Target, error) {
-	id = strings.TrimSpace(id)
-	scope = strings.ToUpper(strings.TrimSpace(scope))
 	if id == "" || (scope != "R" && scope != "S") {
 		return nil, nil
 	}
@@ -275,25 +269,14 @@ func sourceDescriptor(provider, id string, season int) string {
 	if id == "" {
 		return ""
 	}
-	switch strings.ToLower(provider) {
-	case "tvdb":
-		if season < 0 {
-			return "tvdb_movie:" + id
-		}
-		return fmt.Sprintf("tvdb_show:%s:s%d", id, season)
-	case "tmdb":
-		if season < 0 {
-			return "tmdb_movie:" + id
-		}
-		return fmt.Sprintf("tmdb_show:%s:s%d", id, season)
-	case "imdb":
-		if season < 0 {
-			return "imdb_movie:" + id
-		}
-		return fmt.Sprintf("imdb_show:%s:s%d", id, season)
-	default:
+	provider = strings.ToLower(provider)
+	if provider != "tvdb" && provider != "tmdb" && provider != "imdb" {
 		return ""
 	}
+	if season < 0 {
+		return provider + "_movie:" + id
+	}
+	return fmt.Sprintf("%s_show:%s:s%d", provider, id, season)
 }
 
 // mapEpisode projects a source episode through a descriptor's ranges. Rows
@@ -352,23 +335,8 @@ func parseRange(value string) (int, int, error) {
 }
 
 func projectEpisode(spec string, sourceOffset int) (int, bool, error) {
-	parts := strings.SplitN(spec, "|", 2)
-	ratio := 1
-	if len(parts) == 2 {
-		var err error
-		ratio, err = strconv.Atoi(parts[1])
-		if err != nil {
-			return 0, false, fmt.Errorf("invalid target ratio %q", spec)
-		}
-		if ratio == 0 {
-			return 0, false, nil
-		}
-	}
-	if strings.Contains(parts[0], ",") {
-		return 0, false, fmt.Errorf("non-contiguous target range %q is not representable as AniList progress", spec)
-	}
-	start, end, err := parseRange(parts[0])
-	if err != nil {
+	start, end, ratio, err := parseProjection(spec)
+	if err != nil || ratio == 0 {
 		return 0, false, err
 	}
 
