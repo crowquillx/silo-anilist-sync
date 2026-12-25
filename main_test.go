@@ -144,7 +144,7 @@ func TestManifestAdvertisesWatchedImportAndDeviceCodeConfiguration(t *testing.T)
 		descriptor := capability.GetWatchSyncProvider()
 		if !descriptor.GetImportWatched() || !descriptor.GetScrobblePlayback() ||
 			!descriptor.GetImportRatings() || !descriptor.GetExportRatings() || descriptor.GetSyncDropped() ||
-			descriptor.GetMaxBatchSize() != 24 {
+			descriptor.GetMaxBatchSize() != 12 {
 			t.Fatalf("%s descriptor = %#v", capability.GetId(), descriptor)
 		}
 		requiresWatched := descriptor.GetRatingExportRequiresWatched()
