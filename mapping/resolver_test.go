@@ -1,6 +1,9 @@
 package mapping
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestResolveEpisode(t *testing.T) {
 	dataset := NewDataset(Descriptors{
@@ -168,5 +171,23 @@ func TestMapEpisodeSkipsUnreadableRowsDeterministically(t *testing.T) {
 	// The matching row's own target is still validated.
 	if _, _, err := mapEpisode(ranges, 14); err == nil {
 		t.Fatal("expected the unreadable matching target to fail")
+	}
+}
+
+// AniBridge writes a single episode as a bare number, and an open range with
+// a trailing dash.
+func TestBareNumberIsASingleEpisode(t *testing.T) {
+	dataset := NewDataset(Descriptors{"tvdb_show:70350:s0": {
+		"anilist:31": {"1": "1"}, "anilist:32": {"2": "1"}, "anilist:3786": {"6": "1"},
+		"anilist:40": {"8": "1-3|-3"}, "anilist:41": {"9-10": "1|2"},
+	}})
+	for episode, want := range map[int][]Target{6: {{3786, 1}}, 7: {}, 8: {{40, 3}}, 10: {{41, 1}}, 12: {}} {
+		targets, err := dataset.Resolve("tvdb", "70350", 0, episode)
+		if err != nil || !slices.Equal(targets, want) {
+			t.Errorf("episode %d: targets = %v, %v; want %v", episode, targets, err, want)
+		}
+	}
+	if sources := dataset.Reverse(32, 5); len(sources) != 1 || sources[0].Episode != 2 {
+		t.Errorf("sources = %v", sources)
 	}
 }
