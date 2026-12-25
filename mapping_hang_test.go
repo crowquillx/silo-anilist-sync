@@ -101,6 +101,25 @@ func TestHangingARMLeavesTheCallTimeToAnswer(t *testing.T) {
 	}
 }
 
+// A hanging answer that would leave no time to write is cut off. The files'
+// plays before it are still written, and the episode uses no attempt.
+func TestHangingARMIsCutOffInTimeToWrite(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		host := &mappingHost{body: mappingsBefore, lists: armShows(1), armWait: time.Hour}
+		srv, _ := host.start(t, dir)
+		if _, err := srv.mappings.Dataset(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		response := applyBatch(t, srv, ctx, moviePlay(mappedFilm), armEpisode(0, false))
+		if applied, deferred, _, _ := outcomes(response); applied != 1 || deferred != 1 || ctx.Err() != nil {
+			t.Fatalf("response = %v (%v)", response, ctx.Err())
+		}
+	})
+}
+
 // confirmed is longer than a check of the mapping files counts as current.
 const confirmed = time.Minute + time.Second
 
