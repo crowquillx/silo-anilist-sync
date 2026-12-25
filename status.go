@@ -407,6 +407,8 @@ type importSummary struct {
 	states   int
 	ratings  int
 	unmapped []anilist.ListEntry
+	// again is set when the next import reads the same entries again.
+	again bool
 	// shokoSkipped counts entries that only Shoko VFS shows matched by
 	// TVDB, TMDB or IMDb numbering, so they were not imported.
 	shokoSkipped int
@@ -452,7 +454,7 @@ func (s *statusStore) recordImport(ctx context.Context, userID int, summary impo
 				})
 			}
 		}
-		if summary.full {
+		if summary.full && !summary.again {
 			if p.Rescan.Done == nil {
 				p.Rescan.Done = make(map[string]time.Time)
 			}

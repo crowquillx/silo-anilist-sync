@@ -2,17 +2,16 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -24,90 +23,90 @@ const (
 	mappingsBefore = `{"$meta":{"schema_version":"3.0.0"},"tmdb_movie:500":{"anilist:50":{}},"tvdb_show:100:s1":{"anilist:10":{"1-2":"1-2"}},"anidb:7:R":{"anilist:10":{"1-2":"1-2"}}}`
 	// mappingsAfter adds a film and episodes to a show and an AniDB anime.
 	mappingsAfter = `{"$meta":{"schema_version":"3.0.0"},"tmdb_movie:500":{"anilist:50":{}},"tmdb_movie:900":{"anilist:90":{}},"tvdb_show:100:s1":{"anilist:10":{"1-4":"1-4"}},"anidb:7:R":{"anilist:10":{"1-4":"1-4"}}}`
+
+	mappedFilm, newFilm, unknownFilm = "500", "900", "12345"
+	// siloCall is Silo's deadline for one call.
+	siloCall = 2 * time.Minute
 )
 
-// mappingHost serves AniBridge with an ETag and an empty Anime-Lists.
+// mappingHost serves the mapping files and ARM in memory. It is set up
+// between the calls of a synctest bubble.
 type mappingHost struct {
-	mu       sync.Mutex
-	body     string
-	arm      string // ARM's answer, "null" when empty
-	answer   func(*http.Request) (*http.Response, error) // replaces the AniBridge answer when set
-	requests atomic.Int32
-}
-
-func (h *mappingHost) set(body string, answer func(*http.Request) (*http.Response, error)) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.body, h.answer = body, answer
+	mu   sync.Mutex
+	body string
+	arm  string        // ARM's answer, "null" when empty
+	wait time.Duration // before each answer
+	// state is "" while the host is up, or "refusing", "silent" or "dropped".
+	state    string
+	requests int
 }
 
 func (h *mappingHost) RoundTrip(req *http.Request) (*http.Response, error) {
 	h.mu.Lock()
-	body, answer := h.body, h.answer
+	body, arm, wait, state := h.body, h.arm, h.wait, h.state
+	file := req.URL.String() == mapping.DefaultURL || req.URL.String() == mapping.DefaultAnimeListsURL
+	if file {
+		h.requests++
+	}
 	h.mu.Unlock()
-	switch req.URL.String() {
-	case mapping.DefaultAnimeListsURL:
-		h.requests.Add(1)
-		body = `<anime-list/>`
-	case mapping.DefaultURL:
-		h.requests.Add(1)
-		if answer != nil {
-			return answer(req)
-		}
-	default:
-		if body = h.arm; body == "" {
+	switch {
+	case !file:
+		body, state, wait = arm, "", 0
+		if body == "" {
 			body = "null" // for an anime ARM does not know
 		}
+	case req.URL.String() == mapping.DefaultAnimeListsURL:
+		body = `<anime-list/>`
+	}
+	if state == "refusing" {
+		return nil, errors.New("connection refused")
+	}
+	if state == "silent" {
+		wait = time.Hour
+	}
+	select {
+	case <-time.After(wait):
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
 	}
 	response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Etag": {strconv.Itoa(len(body))}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}
-	if req.Header.Get("If-None-Match") == response.Header.Get("Etag") {
+	switch {
+	case state == "dropped":
+		response.Body = io.NopCloser(io.MultiReader(strings.NewReader(body[:len(body)/2]), droppedConnection{}))
+	case req.Header.Get("If-None-Match") == response.Header.Get("Etag"):
 		response.StatusCode, response.Body = http.StatusNotModified, http.NoBody
 	}
 	return response, nil
 }
 
-// start is a fresh plugin process with the given state directory. The test
-// ends once its background work did.
-func (h *mappingHost) start(t *testing.T, dir string) *server {
-	mappings := mapping.NewClient(&http.Client{Transport: h})
-	t.Cleanup(func() { _, _ = mappings.Checked(context.Background()) })
-	mappings.ConfigureAnimap("", dir)
-	return &server{mappings: mappings, status: newTestStatus()}
+type droppedConnection struct{}
+
+func (droppedConnection) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+// start is a fresh plugin process with the given state directory. The bubble
+// ends once its background checks did.
+func (h *mappingHost) start(t *testing.T, dir string) (*server, *batchAniList) {
+	t.Cleanup(func() { time.Sleep(time.Minute) })
+	fake := &batchAniList{episodes: map[int]int{10: 12, 50: 1, 77: 12, 90: 1}, list: map[int]*listedAnime{}}
+	srv := newBatchServer(fake)
+	srv.mappings = mapping.NewClient(&http.Client{Transport: h, Timeout: 30 * time.Second})
+	srv.mappings.ConfigureAnimap("", dir)
+	return srv, fake
 }
 
-// oldCopy saves mappingsBefore, last checked age ago.
-func oldCopy(t *testing.T, host *mappingHost, age time.Duration) string {
+// oldCopy lets an earlier process save mappingsBefore, then lets age pass. It
+// returns the host with mappingsAfter published.
+func oldCopy(t *testing.T, dir string, age time.Duration) *mappingHost {
 	t.Helper()
-	dir := t.TempDir()
-	host.set(mappingsBefore, nil)
-	if _, err := host.start(t, dir).mappings.Checked(context.Background()); err != nil {
+	host := &mappingHost{body: mappingsBefore}
+	srv, _ := host.start(t, dir)
+	if _, err := srv.mappings.Dataset(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	host.requests.Store(0)
-	setMeta(t, dir, "checked_at", time.Now().Add(-age))
-	return dir
-}
-
-func setMeta(t *testing.T, dir, key string, value any) {
-	t.Helper()
-	for _, file := range []string{"anibridge.json.meta", "anime-list.xml.meta"} {
-		path := filepath.Join(dir, file)
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var meta map[string]any
-		if err := json.Unmarshal(data, &meta); err != nil {
-			t.Fatal(err)
-		}
-		meta[key] = value
-		if data, err = json.Marshal(meta); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, data, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	synctest.Wait()
+	time.Sleep(age)
+	host.body, host.requests = mappingsAfter, 0
+	return host
 }
 
 func moviePlay(tmdb string) *pluginv1.WatchSyncEvent {
@@ -118,220 +117,239 @@ func moviePlay(tmdb string) *pluginv1.WatchSyncEvent {
 	}
 }
 
-func applyPlays(t *testing.T, srv *server, ctx context.Context, events ...*pluginv1.WatchSyncEvent) []*pluginv1.WatchSyncApplyResult {
+// answers applies the events in one call and describes what Silo does with
+// each: "applied", "rejected", which it never sends again, or "retry", which
+// it counts as one of five attempts without holding back the connection.
+func answers(t *testing.T, srv *server, events ...*pluginv1.WatchSyncEvent) []string {
 	t.Helper()
-	response, err := srv.ApplyEvents(ctx, &pluginv1.WatchSyncApplyEventsRequest{Context: authContext("7"), Events: events})
-	if err != nil || response.GetFault() != nil {
-		t.Fatalf("response = %v, %v", response, err)
+	ctx, cancel := context.WithTimeout(context.Background(), siloCall)
+	defer cancel()
+	response := applyBatch(t, srv, ctx, events...)
+	describe := func(status pluginv1.WatchSyncApplyStatus, fault *pluginv1.WatchSyncFault) string {
+		switch {
+		case status == statusApplied:
+			return "applied"
+		case status == statusRejected:
+			return "rejected"
+		case status == statusRetry && fault.GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY:
+			return "retry"
+		}
+		return fmt.Sprint(status, fault)
 	}
-	return response.GetResults()
+	out := make([]string, len(events))
+	for i := range events {
+		if fault := response.GetFault(); fault != nil {
+			out[i] = describe(statusRetry, fault)
+			continue
+		}
+		out[i] = describe(response.GetResults()[i].GetStatus(), response.GetResults()[i].GetFault())
+	}
+	return out
 }
 
-const (
-	applyApplied   = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED
-	applyUnchanged = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE
-	applyRejected  = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED
-	applyRetry     = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY
-)
+// TestPlayByCopyAgeHostAndMapping states what the first call of a process
+// answers for a play, by the age of the saved copy's last check, the state of
+// the mapping host and whether the mappings know the title.
+//
+// main is what 0.12's plugin without saved copies answers. It downloads the
+// files at every start, so the copy's age means nothing to it. There are two
+// kinds of difference:
+//
+//   - A title the copy maps is applied while the host is down, where main
+//     only retries, up to Silo's five attempts.
+//   - A copy checked under a minute ago is not checked again. A title it lacks
+//     is rejected, as main does with a file it downloaded up to a day ago. A
+//     fresh main process would find a title published within that minute.
+func TestPlayByCopyAgeHostAndMapping(t *testing.T) {
+	ages := []time.Duration{10 * time.Second, 2 * time.Minute, 30 * time.Minute, 10 * time.Hour, 48 * time.Hour, 200 * time.Hour}
+	all := func(answer string) []string { return slices.Repeat([]string{answer}, len(ages)) }
+	const justChecked = "rejected"
+	except := func(first, rest string) []string { return append([]string{first}, all(rest)[1:]...) }
+	for _, tc := range []struct {
+		host, film, main string
+		here             []string
+	}{
+		{"unchanged", mappedFilm, "applied", all("applied")},
+		{"unchanged", newFilm, "rejected", all("rejected")},
+		{"unchanged", unknownFilm, "rejected", all("rejected")},
+		{"changed", mappedFilm, "applied", all("applied")},
+		{"changed", newFilm, "applied", except(justChecked, "applied")},
+		{"changed", unknownFilm, "rejected", all("rejected")},
+		{"refusing", mappedFilm, "retry", all("applied")},
+		{"refusing", newFilm, "retry", except(justChecked, "retry")},
+		{"refusing", unknownFilm, "retry", except(justChecked, "retry")},
+		{"silent", mappedFilm, "retry", all("applied")},
+		{"silent", newFilm, "retry", except(justChecked, "retry")},
+		{"silent", unknownFilm, "retry", except(justChecked, "retry")},
+		{"dropped", mappedFilm, "retry", all("applied")},
+		{"dropped", newFilm, "retry", except(justChecked, "retry")},
+		{"dropped", unknownFilm, "retry", except(justChecked, "retry")},
+	} {
+		for i, age := range ages {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				host := oldCopy(t, dir, age)
+				switch tc.host {
+				case "unchanged":
+					host.body = mappingsBefore
+				case "changed":
+				default:
+					host.state = tc.host
+				}
+				srv, _ := host.start(t, dir)
+				if got := answers(t, srv, moviePlay(tc.film))[0]; got != tc.here[i] {
+					t.Errorf("copy checked %s ago, host %s, film %s: %s, want %s (main: %s)", age, tc.host, tc.film, got, tc.here[i], tc.main)
+				}
+			})
+		}
+	}
+}
 
-// alreadyWatched answers every AniList read with a completed film, so a
-// mapped rating removal needs one request and changes nothing.
-func alreadyWatched(t *testing.T, onRead func()) *fakeAniList {
+// While the host is down a play the copy lacks is never rejected, however
+// many syncs and restarts that takes. It is applied once the host is back.
+func TestUnmappedPlayIsKeptThroughAnOutage(t *testing.T) {
+	for _, state := range []string{"refusing", "silent", "dropped"} {
+		for _, restarts := range []bool{true, false} {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				host := oldCopy(t, dir, 10*time.Hour)
+				host.state = state
+				srv, _ := host.start(t, dir)
+				for hour := range 30 {
+					if got := answers(t, srv, moviePlay(newFilm), moviePlay(mappedFilm)); !slices.Equal(got, []string{"retry", "applied"}) {
+						t.Fatalf("%s, hour %d: %v", state, hour, got)
+					}
+					time.Sleep(time.Hour)
+					if restarts {
+						srv, _ = host.start(t, dir)
+					}
+				}
+				synctest.Wait()
+				host.state = ""
+				if got := answers(t, srv, moviePlay(newFilm)); got[0] != "applied" {
+					t.Fatalf("%s, then the host is back: %v", state, got)
+				}
+			})
+		}
+	}
+}
+
+// Plays the copy maps are written while the host is slow to answer. The
+// others wait in the same call, together, for one check.
+func TestUnmappedPlaysWaitTogetherAfterTheOthers(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		host := oldCopy(t, dir, 10*time.Hour)
+		host.wait = 20 * time.Second
+		srv, fake := host.start(t, dir)
+		started := time.Now()
+		done := make(chan []string)
+		go func() {
+			done <- answers(t, srv, moviePlay(newFilm), moviePlay(unknownFilm), moviePlay(mappedFilm), moviePlay(newFilm))
+		}()
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		fake.mu.Lock()
+		early := fake.state()
+		fake.mu.Unlock()
+		if !strings.HasPrefix(early, "50:COMPLETED") || strings.Contains(early, "90:") {
+			t.Errorf("list while the host is asked: %s", early)
+		}
+		if got, want := <-done, []string{"applied", "rejected", "applied", "applied"}; !slices.Equal(got, want) {
+			t.Errorf("answers = %v, want %v", got, want)
+		}
+		if took := time.Since(started); took > 35*time.Second || host.requests != 2 {
+			t.Errorf("took %s and %d mapping requests, want one check of each file", took, host.requests)
+		}
+		// The next batch relies on that check.
+		if got := answers(t, srv, moviePlay(unknownFilm))[0]; got != "rejected" || host.requests != 2 {
+			t.Errorf("next batch: %s after %d mapping requests", got, host.requests)
+		}
+	})
+}
+
+// A download that takes the whole call leaves the play for the next sync,
+// which finds the file.
+func TestDownloadOutlastingTheCallKeepsThePlay(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		host := oldCopy(t, dir, 10*time.Hour)
+		srv, _ := host.start(t, dir)
+		srv.mappings.LoadSaved()
+		synctest.Wait() // the check at start is done
+		host.body, host.wait = strings.Replace(mappingsAfter, "3.0.0", "3.0.10", 1), 29*time.Second
+		time.Sleep(time.Hour)
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		result := applyBatch(t, srv, ctx, moviePlay(unknownFilm)).GetResults()[0]
+		if result.GetStatus() != statusRetry || result.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY || ctx.Err() != nil {
+			t.Fatalf("result = %v, %v", result, ctx.Err())
+		}
+		time.Sleep(30 * time.Second)
+		if got := answers(t, srv, moviePlay(unknownFilm))[0]; got != "rejected" {
+			t.Fatalf("after the download: %s", got)
+		}
+	})
+}
+
+// ARM knows an AniDB anime's AniList entry but only guesses the episode in
+// it. So an episode the held files lack waits for newer files, which here
+// name another entry than ARM. ARM answers once the files are confirmed.
+func TestShokoEpisodeWaitsForTheCheckBeforeARM(t *testing.T) {
+	for name, tc := range map[string]struct {
+		state, body, want, list string
+	}{
+		"corrected by the new file": {"", mappingsAfter, "applied", "10:CURRENT/3"},
+		"not in the new file":       {"", mappingsBefore, "applied", "77:CURRENT/3"},
+		"host down":                 {"refusing", mappingsAfter, "retry", ""},
+	} {
+		dir := t.TempDir()
+		synctest.Test(t, func(t *testing.T) {
+			host := oldCopy(t, dir, 10*time.Hour)
+			host.state, host.body, host.arm = tc.state, tc.body, `{"anidb":7,"anilist":77}`
+			srv, fake := host.start(t, dir)
+			auth := authContext("7")
+			auth.CapabilityId = siloVerifiedCapability
+			srv.shokoItemCache().put(siloConnectionKey(siloConfig(auth))+"\x00item", shokoEpisode{anime: "7", season: 1, number: 3, placed: true})
+			event := episodeEvent("a", 3)
+			event.Media.MediaItemId = "item"
+			ctx, cancel := context.WithTimeout(context.Background(), siloCall)
+			defer cancel()
+			response, err := srv.ApplyEvents(ctx, &pluginv1.WatchSyncApplyEventsRequest{Context: auth, Events: []*pluginv1.WatchSyncEvent{event}})
+			if err != nil || len(response.GetResults()) != 1 {
+				t.Fatalf("response = %v, %v", response, err)
+			}
+			status := map[string]pluginv1.WatchSyncApplyStatus{"applied": statusApplied, "retry": statusRetry}[tc.want]
+			if got := fake.state(); response.GetResults()[0].GetStatus() != status || !strings.HasPrefix(got, tc.list) || (got == "") != (tc.list == "") {
+				t.Errorf("%s: %v, list %q", name, response, got)
+			}
+		})
+	}
+}
+
+// watchedList is an account whose show has four watched episodes, of which
+// mappingsBefore places two, and whose film is only in mappingsAfter.
+func watchedList(t *testing.T) []anilist.ListEntry {
+	t.Helper()
 	fake := &fakeAniList{}
 	fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
-		if onRead != nil {
-			onRead()
-		}
-		writeJSON(w, mediaAnswer(map[string]any{"id": 1, "progress": 1, "status": "COMPLETED", "repeat": 0, "score": 0}, 1))
+		writeJSON(w, listAnswer(listEntry(1, 10, "TV", "Show", 4, 0), listEntry(2, 90, "MOVIE", "Film", 1, 80)))
 	})
-	return fake
-}
-
-func unscored(tmdb string) *pluginv1.WatchSyncEvent {
-	return movieRatingEvent(tmdb, tmdb, pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_RATING, 0)
-}
-
-// A play the old copy does not cover waits for the new file; a mapped one in
-// the same batch is sent before that file arrives.
-func TestUnmappedPlayWaitsForTheRunningCheck(t *testing.T) {
-	host := &mappingHost{}
-	dir := oldCopy(t, host, 6*24*time.Hour)
-	mappedSent := make(chan struct{})
-	var once sync.Once
-	alreadyWatched(t, func() { once.Do(func() { close(mappedSent) }) })
-	host.set(mappingsAfter, func(req *http.Request) (*http.Response, error) {
-		select {
-		case <-mappedSent:
-		case <-req.Context().Done():
-			return nil, req.Context().Err()
-		}
-		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(mappingsAfter)), Request: req}, nil
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	results := applyPlays(t, host.start(t, dir), ctx, unscored("900"), unscored("500"))
-	for _, result := range results {
-		if result.GetStatus() != applyUnchanged {
-			t.Fatalf("result = %v", result)
-		}
-	}
-}
-
-func TestUnmappedPlayByAgeOfTheCopy(t *testing.T) {
-	alreadyWatched(t, nil)
-	for name, tc := range map[string]struct {
-		age      time.Duration
-		status   pluginv1.WatchSyncApplyStatus
-		requests int32
-	}{
-		"fresh":  {10 * time.Minute, applyRejected, 0},
-		"1 hour": {time.Hour, applyApplied, 2},
-		"2 days": {2 * 24 * time.Hour, applyApplied, 2},
-		"8 days": {8 * 24 * time.Hour, applyApplied, 2},
-	} {
-		host := &mappingHost{}
-		dir := oldCopy(t, host, tc.age)
-		host.set(mappingsAfter, nil)
-		result := applyPlays(t, host.start(t, dir), context.Background(), moviePlay("900"))[0]
-		if result.GetStatus() != tc.status || host.requests.Load() != tc.requests {
-			t.Errorf("%s: result = %v after %d mapping requests", name, result, host.requests.Load())
-		}
-	}
-}
-
-// failingFor makes the saved copies look as if checks failed since then.
-func failingFor(t *testing.T, dir string, checks int, since time.Duration) {
-	setMeta(t, dir, "checks", checks)
-	setMeta(t, dir, "failing_since", time.Now().Add(-since))
-}
-
-// One dropped download must not reject a play for good. After failures over
-// several hours the held copy decides, on Silo's fifth attempt at the latest.
-func TestUnmappedPlayWhileChecksFail(t *testing.T) {
-	alreadyWatched(t, nil)
-	for name, answer := range map[string]func(*http.Request) (*http.Response, error){
-		"unreachable": func(*http.Request) (*http.Response, error) { return nil, errors.New("connection refused") },
-		"dropped": func(req *http.Request) (*http.Response, error) {
-			cut := io.MultiReader(strings.NewReader(mappingsAfter[:150]), failingReader{})
-			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(cut), Request: req}, nil
-		},
-	} {
-		for _, age := range []time.Duration{time.Hour, 8 * 24 * time.Hour} {
-			host := &mappingHost{}
-			dir := oldCopy(t, host, age)
-			for attempt := 1; attempt <= 5; attempt++ {
-				host.set(mappingsAfter, answer)
-				if attempt > 1 {
-					failingFor(t, dir, attempt-1, time.Duration(attempt-1)*time.Hour)
-				}
-				want := applyRetry
-				if attempt == 5 {
-					want = applyRejected
-				}
-				results := applyPlays(t, host.start(t, dir), context.Background(), moviePlay("900"), unscored("500"))
-				if results[0].GetStatus() != want || results[1].GetStatus() != applyUnchanged {
-					t.Fatalf("%s, attempt %d: results = %v", name, attempt, results)
-				}
-				if want == applyRetry && results[0].GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY {
-					t.Fatalf("%s: %v would defer the connection", name, results[0])
-				}
-			}
-			failingFor(t, dir, 1, time.Hour)
-			host.set(mappingsAfter, nil)
-			if result := applyPlays(t, host.start(t, dir), context.Background(), moviePlay("900"))[0]; result.GetStatus() != applyApplied {
-				t.Fatalf("%s, then the host is back: %v", name, result)
-			}
-		}
-	}
-}
-
-type failingReader struct{}
-
-func (failingReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
-
-// While the host hangs, the play is handed back for itself only.
-func TestUnmappedPlayWhileTheHostHangs(t *testing.T) {
-	host := &mappingHost{}
-	dir := oldCopy(t, host, 6*24*time.Hour)
-	release := make(chan struct{})
-	defer close(release)
-	host.set(mappingsAfter, func(*http.Request) (*http.Response, error) { <-release; return nil, errors.New("gone") })
-	call := func() *pluginv1.WatchSyncApplyResult {
-		ctx, cancel := context.WithTimeout(context.Background(), exportAllowance()+500*time.Millisecond)
-		defer cancel()
-		return applyPlays(t, host.start(t, dir), ctx, moviePlay("900"))[0]
-	}
-	if result := call(); result.GetStatus() != applyRetry || result.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY {
-		t.Fatalf("result = %v, want a retry that does not defer the connection", result)
-	}
-	failingFor(t, dir, 4, 4*time.Hour)
-	if result := call(); result.GetStatus() != applyRejected {
-		t.Fatalf("after repeated failures: %v", result)
-	}
-}
-
-// A title no source knows is rejected by the first sync, and later restarts
-// neither wait nor ask the host again.
-func TestNeverMappedPlayOverRestarts(t *testing.T) {
-	host := &mappingHost{}
-	dir := oldCopy(t, host, 6*24*time.Hour)
-	host.set(mappingsAfter, nil)
-	for hour := range 4 {
-		if result := applyPlays(t, host.start(t, dir), context.Background(), moviePlay("12345"))[0]; result.GetStatus() != applyRejected {
-			t.Fatalf("restart %d: %v", hour, result)
-		}
-		if host.requests.Load() != 2 {
-			t.Fatalf("restart %d: %d mapping requests, want one check of each file", hour, host.requests.Load())
-		}
-	}
-}
-
-// ARM only guesses the episode of an anime the files do not place, so while a
-// check is open such an episode waits for the file, which corrects ARM here.
-func TestShokoEpisodeWaitsForTheCheckBeforeARM(t *testing.T) {
-	host := &mappingHost{arm: `{"anidb":7,"anilist":77}`}
-	event := episodeEvent("a", 3)
-	event.Media.MediaItemId = "item"
-	shoko := func(context.Context, string) (shokoEpisode, error) {
-		return shokoEpisode{anime: "7", season: 1, number: 3, placed: true}, nil
-	}
-	dir := oldCopy(t, host, 6*24*time.Hour)
-	refused := func(*http.Request) (*http.Response, error) { return nil, errors.New("connection refused") }
-	for name, tc := range map[string]struct {
-		answer func(*http.Request) (*http.Response, error)
-		waits  bool
-		want   int
-	}{"failing": {refused, true, 77}, "given up": {refused, false, 77}, "checked": {nil, false, 10}} {
-		dir := copyDir(t, dir)
-		if name == "given up" {
-			failingFor(t, dir, 4, 4*time.Hour)
-		}
-		host.set(mappingsAfter, tc.answer)
-		held, err := host.start(t, dir).mappings.Dataset(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if waits := waitsForCheck(context.Background(), held, event, shoko); waits != tc.waits {
-			t.Errorf("%s: waits = %v", name, waits)
-		}
-		targets, failed := mappedEventTargets(context.Background(), held, event, &pluginv1.WatchSyncApplyResult{}, shoko)
-		if failed != nil || targets[tc.want] != 3 {
-			t.Errorf("%s: targets = %v, %v", name, targets, failed)
-		}
-	}
-}
-
-func copyDir(t *testing.T, from string) string {
-	t.Helper()
-	to := filepath.Join(t.TempDir(), "state")
-	if err := os.CopyFS(to, os.DirFS(from)); err != nil {
+	list, err := newImportCache().list(context.Background(), anilist.NewClient("token", http.DefaultClient), 7)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return to
+	return list.entries
 }
 
-func importAll(t *testing.T, srv *server, ctx context.Context, cursor string, kinds ...pluginv1.WatchSyncRemoteStateKind) (items int, last *pluginv1.WatchSyncListRemoteStateResponse) {
+// importAll runs one import as Silo does, which keeps its cursor when the
+// last page has none.
+func importAll(t *testing.T, srv *server, entries []anilist.ListEntry, cursor string, kinds ...pluginv1.WatchSyncRemoteStateKind) (items int, next string, last *pluginv1.WatchSyncListRemoteStateResponse) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), siloCall)
+	defer cancel()
+	srv.imports = newImportCache()
+	srv.imports.lists[7] = &listSnapshot{entries: entries, fetchedAt: time.Now()}
 	token := ""
 	for {
 		response, err := srv.ListRemoteState(ctx, &pluginv1.WatchSyncListRemoteStateRequest{
@@ -342,145 +360,131 @@ func importAll(t *testing.T, srv *server, ctx context.Context, cursor string, ki
 		}
 		items += len(response.GetItems())
 		if token = response.GetNextPageToken(); token == "" || response.GetFault() != nil {
-			return items, response
+			if next = response.GetNextCursor(); next == "" {
+				next = cursor
+			}
+			return items, next, response
 		}
 	}
 }
 
-// The show has four watched episodes, of which the old copy places two, and
-// the film is only in the new file: neither may be lost, since the cursor
-// moves past both.
 func TestImportPlacesEntriesWithCheckedMappings(t *testing.T) {
-	fake := &fakeAniList{}
-	fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
-		writeJSON(w, listAnswer(listEntry(1, 10, "TV", "Show", 4, 0), listEntry(2, 90, "MOVIE", "Film", 1, 80)))
-	})
-	list, err := newImportCache().list(context.Background(), anilist.NewClient("token", http.DefaultClient), 7)
-	if err != nil {
-		t.Fatal(err)
-	}
-	refused := func(*http.Request) (*http.Response, error) { return nil, errors.New("connection refused") }
+	entries := watchedList(t)
 	const rating = pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_RATING
 	for name, tc := range map[string]struct {
 		cursor string
 		kinds  []pluginv1.WatchSyncRemoteStateKind
 		age    time.Duration
-		answer func(*http.Request) (*http.Response, error)
 		items  int
-		asked  int32
+		asked  int
 	}{
-		"full":                      {"", nil, 6 * 24 * time.Hour, nil, 5, 2},
-		"incremental":               {"inc:500", nil, 2 * 24 * time.Hour, nil, 5, 2},
-		"ratings":                   {"", []pluginv1.WatchSyncRemoteStateKind{rating}, 6 * 24 * time.Hour, nil, 1, 2},
-		"fresh copy":                {"", nil, 10 * time.Minute, nil, 2, 0},
-		"over a week":               {"", nil, 8 * 24 * time.Hour, nil, 5, 2},
-		
-		"nothing changed, no check": {"inc:5000", nil, time.Hour, nil, 0, 0},
+		"full":            {"", nil, 10 * time.Hour, 5, 2},
+		"incremental":     {"inc:500", nil, 48 * time.Hour, 5, 2},
+		"ratings":         {"", []pluginv1.WatchSyncRemoteStateKind{rating}, 10 * time.Hour, 1, 2},
+		"over a week":     {"", nil, 200 * time.Hour, 5, 2},
+		"just checked":    {"", nil, 10 * time.Second, 2, 0},
+		"nothing changed": {"inc:5000", nil, 10 * time.Hour, 0, 0},
 	} {
-		host := &mappingHost{}
-		dir := oldCopy(t, host, tc.age)
-		host.set(mappingsAfter, tc.answer)
-		srv := host.start(t, dir)
-		srv.imports = newImportCache()
-		srv.imports.lists[7] = list
-		items, last := importAll(t, srv, context.Background(), tc.cursor, tc.kinds...)
-		if last.GetFault() != nil || items != tc.items || host.requests.Load() != tc.asked || last.GetNextCursor() == "" {
-			t.Errorf("%s: %d items after %d mapping requests, last page %v", name, items, host.requests.Load(), last)
+		dir := t.TempDir()
+		synctest.Test(t, func(t *testing.T) {
+			host := oldCopy(t, dir, tc.age)
+			srv, _ := host.start(t, dir)
+			items, next, last := importAll(t, srv, entries, tc.cursor, tc.kinds...)
+			if last.GetFault() != nil || items != tc.items || host.requests != tc.asked || next == tc.cursor || last.GetCompleteSnapshot() == strings.HasPrefix(tc.cursor, "inc:") {
+				t.Errorf("%s: %d items after %d mapping requests, cursor %q, last page %v", name, items, host.requests, next, last)
+			}
+		})
+	}
+}
+
+// While the host is down an import still brings what the copy places, but
+// Silo's cursor and a requested rescan stay open, so nothing is skipped once
+// the host is back.
+func TestImportDuringAnOutageKeepsTheCursor(t *testing.T) {
+	entries := watchedList(t)
+	for _, state := range []string{"refusing", "silent", "dropped"} {
+		for _, cursor := range []string{"", "inc:500"} {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				host := oldCopy(t, dir, 10*time.Hour)
+				host.state = state
+				srv, _ := host.start(t, dir)
+				srv.status.requestRescan(context.Background())
+				for hour := range 8 {
+					items, next, last := importAll(t, srv, entries, cursor)
+					if items != 2 || last.GetFault() != nil || next != cursor || !strings.Contains(strings.Join(last.GetWarnings(), " "), "read again at the next sync") {
+						t.Fatalf("%s, hour %d: %d items, cursor %q, last page %v", state, hour, items, next, last)
+					}
+					const rating = pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_RATING
+					if items, _, last := importAll(t, srv, entries, "", rating); items != 0 || last.GetFault() != nil || last.GetCompleteSnapshot() {
+						t.Fatalf("%s, hour %d: %d ratings, last page %v", state, hour, items, last)
+					}
+					if !srv.status.fullScanDue(context.Background(), 7, false) {
+						t.Fatalf("%s, hour %d: the rescan counts as done", state, hour)
+					}
+					time.Sleep(time.Hour)
+				}
+				synctest.Wait()
+				host.state = ""
+				items, next, last := importAll(t, srv, entries, cursor)
+				if items != 5 || last.GetFault() != nil || next == cursor || srv.status.fullScanDue(context.Background(), 7, false) {
+					t.Fatalf("%s, then the host is back: %d items, cursor %q, last page %v", state, items, next, last)
+				}
+			})
 		}
 	}
 }
 
-// While a new file downloads, an account whose import needs it waits, pages
-// of a prepared import and imports with nothing changed do not, and the
-// waiting import ends in a retry, never in a cursor.
+// An import waiting for a slow host does not hold up an import with nothing
+// changed, nor the admin page.
 func TestImportWaitsWithoutHoldingUpOthers(t *testing.T) {
-	fake := &fakeAniList{}
-	fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
-		writeJSON(w, listAnswer(listEntry(1, 10, "TV", "Show", 4, 0)))
-	})
-	list, err := newImportCache().list(context.Background(), anilist.NewClient("token", http.DefaultClient), 7)
-	if err != nil {
-		t.Fatal(err)
-	}
-	host := &mappingHost{}
-	dir := oldCopy(t, host, 6*24*time.Hour)
-	asked, release := make(chan struct{}), make(chan struct{})
-	host.set(mappingsAfter, func(*http.Request) (*http.Response, error) {
-		close(asked)
-		<-release
-		return nil, errors.New("gone")
-	})
-	srv := host.start(t, dir)
-	srv.imports = newImportCache()
-	srv.imports.lists[7] = list
-	ctx, cancel := context.WithCancel(context.Background())
-	waiting := make(chan *pluginv1.WatchSyncListRemoteStateResponse, 1)
-	go func() {
-		response, _ := srv.ListRemoteState(ctx, &pluginv1.WatchSyncListRemoteStateRequest{Context: authContext("7"), PageSize: 1})
-		waiting <- response
-	}()
-	<-asked
-	if items, last := importAll(t, srv, context.Background(), "inc:5000"); items != 0 || last.GetFault() != nil {
-		t.Fatalf("an import with nothing changed: %d items, %v", items, last)
-	}
-	select {
-	case response := <-waiting:
-		t.Fatalf("the import did not wait: %v", response)
-	default:
-	}
-	cancel()
-	response := <-waiting
-	if response.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY || response.GetNextCursor() != "" {
-		t.Fatalf("response = %v", response)
-	}
-	close(release)
-}
-
-// A failing check does not move the import's cursor past what the held copy
-// lacks. When checks keep failing the held copy is used.
-func TestImportWhileChecksFail(t *testing.T) {
-	fake := &fakeAniList{}
-	fake.serve(t, func(_ graphQLRequest, w http.ResponseWriter) {
-		writeJSON(w, listAnswer(listEntry(1, 10, "TV", "Show", 4, 0)))
-	})
-	host := &mappingHost{}
-	dir := oldCopy(t, host, 6*24*time.Hour)
-	host.set(mappingsAfter, func(*http.Request) (*http.Response, error) { return nil, errors.New("connection refused") })
-	for _, final := range []bool{false, true} {
-		if final {
-			failingFor(t, dir, 4, 4*time.Hour)
-		}
-		srv := host.start(t, dir)
+	entries := watchedList(t)
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		host := oldCopy(t, dir, 10*time.Hour)
+		host.wait = 25 * time.Second
+		srv, _ := host.start(t, dir)
 		srv.imports = newImportCache()
-		items, last := importAll(t, srv, context.Background(), "")
-		if final && (items != 2 || last.GetFault() != nil || last.GetNextCursor() == "") {
-			t.Fatalf("after repeated failures: %d items, %v", items, last)
+		srv.imports.lists[7] = &listSnapshot{entries: entries, fetchedAt: time.Now()}
+		list := func(cursor string) *pluginv1.WatchSyncListRemoteStateResponse {
+			response, err := srv.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{Context: authContext("7"), PageSize: 100, Cursor: cursor})
+			if err != nil {
+				t.Error(err)
+			}
+			return response
 		}
-		if !final && (last.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY || last.GetNextCursor() != "") {
-			t.Fatalf("after one failure: %v", last)
+		waiting := make(chan *pluginv1.WatchSyncListRemoteStateResponse)
+		go func() { waiting <- list("") }()
+		time.Sleep(10 * time.Second)
+		started := time.Now()
+		if response := list("inc:5000"); response.GetFault() != nil || response.GetNextCursor() == "" {
+			t.Errorf("an import with nothing changed: %v", response)
 		}
-	}
+		srv.mappingStatus()
+		if waited := time.Since(started); waited != 0 {
+			t.Errorf("others waited %s", waited)
+		}
+		if response := <-waiting; len(response.GetItems()) != 5 {
+			t.Errorf("the waiting import: %v", response)
+		}
+	})
 }
 
 func TestConfigureStartsReadingTheMappings(t *testing.T) {
 	t.Setenv("SILO_PLUGIN_CACHE_DIR", t.TempDir())
-	host := &mappingHost{body: mappingsBefore}
-	asked := make(chan struct{})
-	host.set(mappingsBefore, func(*http.Request) (*http.Response, error) {
-		close(asked)
-		return nil, errors.New("connection refused")
+	synctest.Test(t, func(t *testing.T) {
+		host := &mappingHost{body: mappingsBefore}
+		srv, _ := host.start(t, "")
+		srv.warmOnce.Do(func() {}) // no animap check
+		if err := srv.configureMappings(context.Background(), nil); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		time.Sleep(time.Second)
+		if host.requests != 2 {
+			t.Fatalf("mapping requests = %d before any call", host.requests)
+		}
 	})
-	srv := &server{mappings: mapping.NewClient(&http.Client{Transport: host})}
-	t.Cleanup(func() { _, _ = srv.mappings.Checked(context.Background()) })
-	srv.warmOnce.Do(func() {}) // no animap check
-	if err := srv.configureMappings(context.Background(), nil); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-asked:
-	case <-time.After(10 * time.Second):
-		t.Fatal("configuring did not start reading the mappings")
-	}
 }
 
 func TestMappingPageRowShowsLastCheckWithTheFailure(t *testing.T) {

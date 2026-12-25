@@ -35,6 +35,11 @@ type server struct {
 	// pending remembers finished plays not yet applied. A nil pending
 	// remembers nothing.
 	pending *pendingCompletions
+	// entryLocks keeps overlapping calls off each other's list entries.
+	entryLocks entryLocks
+	// anilistHTTP sends exports. Nil uses the client every call shares, with
+	// its pacing.
+	anilistHTTP *http.Client
 
 	// connected holds accounts validated moments ago. See connected_account.go.
 	connected connectedAccounts
@@ -279,6 +284,7 @@ func main() {
 	// Until Silo sends the settings, animap uses its defaults.
 	srv.mappings.ConfigureAnimap(mapping.DefaultAnimapURL, pluginStateDir(pluginID))
 	go srv.startAnimapWithoutConfigure(context.Background())
+	go pruneShokoIndexes(pluginStateDir(pluginID), time.Now())
 	authorization := device.NewService()
 	authorization.OnAuthorized = srv.onAuthorized
 	sdkruntime.ServeManifestWithOptions(manifestJSON, version,

@@ -111,6 +111,7 @@ func TestPacedReadsStayUnderTheLimitSiloReports(t *testing.T) {
 		{"standard key", 20, 20, 3000, 299 * time.Second, 301 * time.Second},
 		{"elevated key", 100, 100, 3000, 59 * time.Second, 61 * time.Second},
 		{"lowered limit", 2, 1, 60, 57 * time.Second, 65 * time.Second},
+		{"limit below one a second, reported as 0", 0.5, 1, 20, 76 * time.Second, 95 * time.Second},
 		{"limiting off", 0, 0, 3000, 0, 2 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -122,7 +123,7 @@ func TestPacedReadsStayUnderTheLimitSiloReports(t *testing.T) {
 					t.Errorf("took %v, want %v to %v", took, tc.min, tc.max)
 				}
 				// A limit below the assumed one may refuse the first few.
-				if tc.limit != 2 && silo.refused != 0 {
+				if (tc.limit == 0 || tc.limit >= 20) && silo.refused != 0 {
 					t.Errorf("refused %d requests", silo.refused)
 				}
 			})

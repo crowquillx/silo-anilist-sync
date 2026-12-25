@@ -142,7 +142,7 @@ func (c *Client) loadAnimap(url, dir string) {
 }
 
 func (c *Client) animapDue() bool {
-	return c.animapURL != "" && c.due(c.animapState)
+	return c.animapURL != "" && c.due(c.animapState, c.clock())
 }
 
 // animapJob is one check for a new animap release, with what it needs from

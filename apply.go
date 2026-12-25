@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	// requestsPerEvent is the AniList requests one export usually takes: a
+	// requestsPerEvent is the AniList requests one export takes at least: a
 	// read of the list entry and the write.
 	requestsPerEvent = 2
 	// requestAllowance is the time budgeted for one AniList request itself,
@@ -28,6 +28,11 @@ const (
 	// deferredRetryAfter is when Silo should send events deferred because
 	// the call ran out of time.
 	deferredRetryAfter = 30 * time.Second
+	// resolveTime is how long a call may take to check and map its events
+	// before it starts on AniList with those it has. All of that comes before
+	// the first request, so a mapping service or Silo that hangs or refuses
+	// must not use up the whole call. Loading the mapping data is not counted.
+	resolveTime = 45 * time.Second
 )
 
 func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEventsRequest) (*pluginv1.WatchSyncApplyEventsResponse, error) {
@@ -45,9 +50,16 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 	pendingKeys, behaviors := s.notePendingCompletions(ctx, userID, events, behavior)
 	needsMapping := false
 	var verifiedKeys []string
+	resolveUntil := time.Now().Add(resolveTime)
 	for i, event := range events {
 		var err error
-		verified[i], err = verifyZeroStop(ctx, auth, event)
+		if isZeroStop(auth, event) {
+			if time.Now().After(resolveUntil) {
+				results[i] = deferredResult(event.GetEventId())
+				continue
+			}
+			verified[i], err = waitOutRefusals(ctx, resolveUntil, func() (bool, error) { return verifyZeroStop(ctx, auth, event) })
+		}
 		if err != nil {
 			results[i] = siloVerificationErrorResult(event.GetEventId(), err)
 			continue
@@ -64,76 +76,94 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 	var client *anilist.Client
 	if needsMapping {
 		var err error
-		dataset, err = mappingsInTime(ctx, s.mappings.Dataset)
+		client = anilist.NewClient(auth.GetCredentials().GetAccessToken(), s.anilistHTTP)
+		loadStart := time.Now()
+		dataset, err = mappingsInTime(ctx, client, s.mappings.Dataset)
+		resolveUntil = resolveUntil.Add(time.Since(loadStart))
 		if err != nil {
 			return &pluginv1.WatchSyncApplyEventsResponse{Fault: faultFromError(err)}, nil
 		}
-		client = anilist.NewClient(auth.GetCredentials().GetAccessToken(), nil)
 	}
-	shoko := s.exportShokoLookup(auth)
+	shoko := s.exportShokoLookup(auth, resolveUntil)
+	newBatch := func() *exportBatch {
+		return &exportBatch{client: client, locks: &s.entryLocks, userID: userID, onlyExisting: behavior.onlyExistingEntries}
+	}
+	batch, late := newBatch(), newBatch()
+	planned := make([]*plannedExport, len(events))
+	// unmapped are the events the held mapping files do not place, though
+	// newer files may. Silo never sends a rejected play again, so these wait
+	// for a check of the files, after the other events are written.
+	var unmapped []int
+	reachesAniList := make([]bool, len(events))
+	deferred := false
+	for i, event := range events {
+		if results[i] == nil {
+			reachesAniList[i] = needsAniList(event, behaviors[i], verified[i])
+			// Silo gives each call a deadline. Events that may not finish in
+			// time are handed back as rate limited, so Silo sends them again
+			// shortly without counting them as failures.
+			deferred = deferred || (reachesAniList[i] && (deadlineTooClose(ctx, client, requestsPerEvent) || time.Now().After(resolveUntil)))
+			if deferred && reachesAniList[i] {
+				results[i] = deferredResult(event.GetEventId())
+				continue
+			}
+			if reachesAniList[i] && dataset.Unconfirmed() != nil {
+				// ARM names an anime's AniList entry but not the episode in
+				// it, which newer files may, so it does not count as placing.
+				if _, result := planEvent(ctx, dataset.WithoutARM(), event, behaviors[i], verified[i], shoko); isRejected(result) {
+					unmapped = append(unmapped, i)
+					continue
+				}
+			}
+			if planned[i], results[i] = planEvent(ctx, dataset, event, behaviors[i], verified[i], shoko); planned[i] != nil {
+				batch.exports = append(batch.exports, planned[i])
+			}
+		}
+		if results[i].GetFault().GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL {
+			break
+		}
+	}
+	batchFault := batch.apply(ctx)
+	if batchFault == nil && len(unmapped) > 0 {
+		dataset, err := mappingsInTime(ctx, client, s.mappings.Checked)
+		if err == nil {
+			err = dataset.Unconfirmed()
+		}
+		for _, i := range unmapped {
+			planned[i], results[i] = s.planUnmapped(ctx, client, dataset, err, events[i], behaviors[i], verified[i], shoko)
+			if planned[i] != nil {
+				late.exports = append(late.exports, planned[i])
+			}
+		}
+		batchFault = late.apply(ctx)
+	}
 	var outcomes []exportOutcome
 	failure := ""
-	deferred := false
-	// settle notes an event's result for the status page. It returns the
-	// fault for the whole batch when AniList rejected the credential.
-	settle := func(i int) *pluginv1.WatchSyncFault {
-		event := events[i]
-		if fault := results[i].GetFault(); fault.GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL {
+	for i, event := range events {
+		if planned[i] != nil {
+			if slices.Contains(unmapped, i) {
+				results[i] = late.result(planned[i])
+			} else {
+				results[i] = batch.result(planned[i])
+			}
+		}
+		fault := results[i].GetFault()
+		if results[i] == nil {
+			fault = batchFault
+		}
+		if fault.GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL {
 			// A rejected credential fails every event. Report it for the
 			// whole batch so Silo keeps the events and asks for a reconnect,
 			// instead of recording each one as failed.
 			s.status.recordCall(ctx, userID, auth.GetCapabilityId(), auth.GetCredentials().GetAccessToken(), true, fault.GetSafeMessage())
 			s.status.recordExports(ctx, userID, outcomes)
-			return fault
+			return &pluginv1.WatchSyncApplyEventsResponse{Fault: fault}, nil
 		}
-		if needsAniList(event, behaviors[i], verified[i]) || results[i].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
+		if reachesAniList[i] || results[i].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
 			outcome := outcomeFor(event, results[i])
 			outcomes = append(outcomes, outcome)
 			if outcome.status == "retry" && failure == "" {
 				failure = outcome.reason
-			}
-		}
-		return nil
-	}
-	// unmapped are the events the held mappings do not cover while the last
-	// check for newer ones is not done or failed. They are settled after all the others.
-	var unmapped []int
-	for i, event := range events {
-		reachesAniList := results[i] == nil && needsAniList(event, behaviors[i], verified[i])
-		if results[i] == nil {
-			// Silo gives each call a deadline. Events that may not finish in
-			// time are handed back as rate limited, so Silo sends them again
-			// shortly without counting them as failures.
-			deferred = deferred || (reachesAniList && deadlineTooClose(ctx))
-			if deferred && reachesAniList {
-				results[i] = deferredResult(event.GetEventId())
-				continue
-			}
-			if reachesAniList && waitsForCheck(ctx, dataset, event, shoko) {
-				unmapped = append(unmapped, i)
-				continue
-			}
-			results[i] = applyVerifiedEvent(ctx, client, dataset, event, behaviors[i], verified[i], shoko)
-		}
-		if fault := settle(i); fault != nil {
-			return &pluginv1.WatchSyncApplyEventsResponse{Fault: fault}, nil
-		}
-	}
-	if len(unmapped) > 0 {
-		dataset, err := mappingsInTime(ctx, s.mappings.Checked)
-		for _, i := range unmapped {
-			switch {
-			case err != nil:
-				results[i] = applyErrorResult(events[i].GetEventId(), err)
-			case deadlineTooClose(ctx) && mapsEvent(ctx, dataset, events[i], shoko):
-				// Not a rate limit, for which Silo would hold back the whole
-				// connection: only this event has to come again.
-				results[i] = applyErrorResult(events[i].GetEventId(), errNoTimeLeft)
-			default:
-				results[i] = applyVerifiedEvent(ctx, client, dataset, events[i], behaviors[i], verified[i], shoko)
-			}
-			if fault := settle(i); fault != nil {
-				return &pluginv1.WatchSyncApplyEventsResponse{Fault: fault}, nil
 			}
 		}
 	}
@@ -180,66 +210,54 @@ func (s *server) notePendingCompletions(ctx context.Context, userID int, events 
 	return keys, behaviors
 }
 
-// deadlineTooClose reports whether one more export might not finish before
-// the call's deadline, given the AniList pacing ahead of it.
-func deadlineTooClose(ctx context.Context) bool {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return false
-	}
-	return time.Until(deadline) < exportAllowance()
-}
-
-func exportAllowance() time.Duration {
-	return anilist.EstimatedDelay(requestsPerEvent) + requestsPerEvent*requestAllowance + deadlineMargin
-}
-
-// errNoTimeLeft hands back an event whose mapping arrived too late in the call.
-var errNoTimeLeft = &mapping.TemporaryError{Err: errors.New("newer mappings arrived too late in this call; the next sync sends it")}
-
 // mappingsInTime reads the mappings, which may wait for a download, leaving
 // time for one export before the call's deadline.
-func mappingsInTime(ctx context.Context, read func(context.Context) (mapping.Catalog, error)) (mapping.Catalog, error) {
+func mappingsInTime(ctx context.Context, client *anilist.Client, read func(context.Context) (mapping.Catalog, error)) (mapping.Catalog, error) {
 	if deadline, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-exportAllowance()))
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-timeNeeded(client, requestsPerEvent)))
 		defer cancel()
 	}
 	return read(ctx)
 }
 
-// waitsForCheck reports whether an event is to be settled only after the check
-// for newer mappings, because the held files do not place it. An answer that
-// takes ARM does not count: ARM names an AniDB anime's AniList entry but not
-// the episode in it, which a newer file may.
-func waitsForCheck(ctx context.Context, dataset mapping.Catalog, event *pluginv1.WatchSyncEvent, shoko shokoLookup) bool {
-	return dataset.Unchecked() &&
-		!(mapsEvent(ctx, dataset.WithoutARM(), event, shoko) && mapsEvent(ctx, dataset, event, shoko))
-}
+// errNoTimeLeft hands back an event whose mapping arrived too late in the call.
+var errNoTimeLeft = &mapping.TemporaryError{Err: errors.New("newer mappings arrived too late in this call; the next sync sends it")}
 
-// mapsEvent reports whether applying an event would not end in a rejection
-// for its mapping. Any other outcome, such as a failed read, counts as
-// mapped, as newer mappings would not change it.
-func mapsEvent(ctx context.Context, dataset mapping.Catalog, event *pluginv1.WatchSyncEvent, shoko shokoLookup) bool {
-	scratch := &pluginv1.WatchSyncApplyResult{}
-	if isRating(event) {
-		if event.GetMedia().GetMediaType() != pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE {
-			return true
-		}
-		targets, failed := mappedTargets(ctx, dataset, event, scratch)
-		return !isRejected(failed) && len(targets) < 2
+// planUnmapped plans an event the held files did not place, after a check of
+// them. unconfirmed is set when that check did not succeed, and then the event
+// is not rejected but handed back with a temporary fault, which Silo counts as
+// one of its five attempts and which does not hold back the connection.
+func (s *server) planUnmapped(ctx context.Context, client *anilist.Client, dataset mapping.Catalog, unconfirmed error, event *pluginv1.WatchSyncEvent, behavior watchBehavior, siloPlayed bool, shoko shokoLookup) (*plannedExport, *pluginv1.WatchSyncApplyResult) {
+	files := dataset
+	if unconfirmed != nil {
+		files = dataset.WithoutARM()
 	}
-	_, failed := mappedEventTargets(ctx, dataset, event, scratch, shoko)
-	return !isRejected(failed)
+	planned, result := planEvent(ctx, files, event, behavior, siloPlayed, shoko)
+	if isRejected(result) && unconfirmed != nil {
+		return nil, applyErrorResult(event.GetEventId(), unconfirmed)
+	}
+	if planned != nil && deadlineTooClose(ctx, client, requestsPerEvent) {
+		return nil, applyErrorResult(event.GetEventId(), errNoTimeLeft)
+	}
+	return planned, result
 }
 
 func isRejected(result *pluginv1.WatchSyncApplyResult) bool {
 	return result.GetStatus() == pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED
 }
 
-func isRating(event *pluginv1.WatchSyncEvent) bool {
-	return event.GetOperation() == pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SET_RATING ||
-		event.GetOperation() == pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_RATING
+// deadlineTooClose reports whether the given AniList requests might not finish
+// before the call's deadline, given the pacing ahead of them.
+func deadlineTooClose(ctx context.Context, client *anilist.Client, requests int) bool {
+	deadline, ok := ctx.Deadline()
+	return ok && time.Until(deadline) < timeNeeded(client, requests)
+}
+
+// timeNeeded is the time to keep free before a call's deadline for the given
+// AniList requests, with the pacing ahead of them.
+func timeNeeded(client *anilist.Client, requests int) time.Duration {
+	return client.EstimatedDelay(requests) + time.Duration(requests)*requestAllowance + deadlineMargin
 }
 
 func deferredResult(eventID string) *pluginv1.WatchSyncApplyResult {
@@ -313,98 +331,53 @@ func appliesWatchedState(event *pluginv1.WatchSyncEvent, behavior watchBehavior)
 	}
 }
 
-func applyEvent(ctx context.Context, client *anilist.Client, dataset mapping.Catalog, event *pluginv1.WatchSyncEvent, behavior watchBehavior) *pluginv1.WatchSyncApplyResult {
-	return applyVerifiedEvent(ctx, client, dataset, event, behavior, false, nil)
-}
-
-// applyVerifiedEvent applies one event. shoko, set for a connection with
-// Silo access, reads episode files so Shoko VFS episodes map by AniDB.
-func applyVerifiedEvent(ctx context.Context, client *anilist.Client, dataset mapping.Catalog, event *pluginv1.WatchSyncEvent, behavior watchBehavior, siloPlayed bool, shoko shokoLookup) *pluginv1.WatchSyncApplyResult {
+// planEvent resolves an event to its AniList entries, or returns its result
+// when it needs none. shoko, set for a connection with Silo access, reads
+// episode files so Shoko VFS episodes map by AniDB.
+func planEvent(ctx context.Context, dataset mapping.Catalog, event *pluginv1.WatchSyncEvent, behavior watchBehavior, siloPlayed bool, shoko shokoLookup) (*plannedExport, *pluginv1.WatchSyncApplyResult) {
 	result := &pluginv1.WatchSyncApplyResult{EventId: event.GetEventId()}
 	switch event.GetOperation() {
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_START,
 		pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_PAUSE:
 		result.Status = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE
-		return result
+		return nil, result
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP,
 		pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED:
 		if !appliesWatchedState(event, behavior) && !(siloPlayed && event.GetOperation() == pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP) {
 			result.Status = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE
-			return result
+			return nil, result
 		}
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SET_RATING,
 		pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_RATING:
-		return applyRating(ctx, client, dataset, event, behavior)
+		return planRating(ctx, dataset, event)
 	default:
-		return rejected(result, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT, "AniList does not support this watch synchronization operation")
+		return nil, rejected(result, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT, "AniList does not support this watch synchronization operation")
 	}
 	targets, failed := mappedEventTargets(ctx, dataset, event, result, shoko)
 	if failed != nil {
-		return failed
+		return nil, failed
 	}
-	ids := make([]int, 0, len(targets))
-	for id := range targets {
-		ids = append(ids, id)
-	}
-	sort.Ints(ids)
-	applied := !behavior.onlyExistingEntries
-	for _, id := range ids {
-		if behavior.onlyExistingEntries {
-			updated, err := client.AdvanceProgressIfExisting(ctx, id, targets[id])
-			if err != nil {
-				return applyErrorResult(event.GetEventId(), err)
-			}
-			applied = applied || updated
-			continue
-		}
-		if err := client.AdvanceProgress(ctx, id, targets[id]); err != nil {
-			return applyErrorResult(event.GetEventId(), err)
-		}
-	}
-	if !applied {
-		result.Status = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE
-		return result
-	}
-	result.Status = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED
-	return result
+	return newPlannedExport(event, targets), nil
 }
 
-// applyRating sets or clears a movie's AniList score.
-func applyRating(ctx context.Context, client *anilist.Client, dataset mapping.Catalog, event *pluginv1.WatchSyncEvent, behavior watchBehavior) *pluginv1.WatchSyncApplyResult {
+// planRating resolves a movie rating to its AniList entry.
+func planRating(ctx context.Context, dataset mapping.Catalog, event *pluginv1.WatchSyncEvent) (*plannedExport, *pluginv1.WatchSyncApplyResult) {
 	result := &pluginv1.WatchSyncApplyResult{EventId: event.GetEventId()}
 	if event.GetMedia().GetMediaType() != pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE {
-		return rejected(result, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT, "AniList Sync syncs ratings for movies only")
+		return nil, rejected(result, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT, "AniList Sync syncs ratings for movies only")
 	}
 	set := event.GetOperation() == pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SET_RATING
 	if set && (event.GetRating() < 1 || event.GetRating() > 10) {
-		return rejected(result, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST, "rating must be from 1 to 10")
+		return nil, rejected(result, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST, "rating must be from 1 to 10")
 	}
 	targets, failed := mappedTargets(ctx, dataset, event, result)
 	if failed != nil {
-		return failed
+		return nil, failed
 	}
 	if len(targets) != 1 {
-		return rejected(result, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT, "the movie maps to several AniList entries, so its rating is not synced")
+		return nil, rejected(result, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT, "the movie maps to several AniList entries, so its rating is not synced")
 	}
-	var mediaID int
-	for id := range targets {
-		mediaID = id
-	}
-	var changed bool
-	var err error
-	if set {
-		changed, err = client.SetScore(ctx, mediaID, int(event.GetRating()), behavior.onlyExistingEntries)
-	} else {
-		changed, err = client.RemoveScore(ctx, mediaID)
-	}
-	if err != nil {
-		return applyErrorResult(event.GetEventId(), err)
-	}
-	result.Status = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE
-	if changed {
-		result.Status = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED
-	}
-	return result
+	return newPlannedExport(event, targets), nil
 }
 
 // mappedTargets resolves an event to AniList entries, or returns the result

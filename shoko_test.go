@@ -129,6 +129,14 @@ func fakeAniListWrites(t *testing.T) (*[]map[string]any, func()) {
 			_, _ = w.Write([]byte(`{"data":{"SaveMediaListEntry":{"id":1}}}`))
 			return
 		}
+		if ids, ok := req.Variables["ids"].([]any); ok {
+			media := []any{}
+			for _, id := range ids {
+				media = append(media, map[string]any{"id": id, "episodes": 12, "mediaListEntry": nil})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Page": map[string]any{"media": media}}})
+			return
+		}
 		_, _ = w.Write([]byte(`{"data":{"Media":{"id":1,"episodes":12,"mediaListEntry":null}}}`))
 	}))
 	old := anilist.Endpoint
@@ -234,7 +242,8 @@ func TestVerifiedExportMapsShokoEpisodesByAniDB(t *testing.T) {
 	for _, write := range *writes {
 		got[write["mediaId"].(float64)] = append(got[write["mediaId"].(float64)], write["progress"].(float64))
 	}
-	if len(got[30]) != 2 || got[30][0] != 5 || len(got[31]) != 1 || got[31][0] != 2 || len(got[11]) != 1 || len(got) != 3 {
+	// The repeated episode needs no write of its own.
+	if len(got[30]) != 1 || got[30][0] != 5 || len(got[31]) != 1 || got[31][0] != 2 || len(got[11]) != 1 || len(got) != 3 {
 		t.Errorf("AniList writes = %v", got)
 	}
 	if reads["vfs-regular"] != 1 {

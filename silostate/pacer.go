@@ -15,8 +15,8 @@ const (
 	defaultKeyLimit = 20
 	// A pacer keeps to half the key's limit. The other half stays free for the
 	// watched checks and the file reads of exports, which use the same key and
-	// are not paced: at the default limit, that is an export batch's ten file
-	// reads even within one second.
+	// are not paced: at the default limit, ten a second. An
+	// export batch can need more, so exports wait out a 429 themselves.
 	pacedShare = 0.5
 
 	// maxPacedFailures and maxPacedRefusals bound how often one read is sent
@@ -29,6 +29,10 @@ const (
 	// maxRetryAfter fails the read.
 	unknownRetryAfter = 5 * time.Second
 	maxRetryAfter     = 2 * time.Minute
+
+	// slowKeyLimit stands for every limit below one request a second. Silo
+	// cuts those to a whole number and reports 0, so this takes the middle.
+	slowKeyLimit = 0.5
 )
 
 // Pacer keeps long background readings under the request limit of the Silo
@@ -52,8 +56,8 @@ func NewPacer(backoff time.Duration) *Pacer {
 	return &Pacer{backoff: backoff, interval: paceInterval(defaultKeyLimit)}
 }
 
-func paceInterval(limit int) time.Duration {
-	return time.Duration(float64(time.Second) / (float64(limit) * pacedShare))
+func paceInterval(limit float64) time.Duration {
+	return time.Duration(float64(time.Second) / (limit * pacedShare))
 }
 
 // wait returns once the next request may be sent, or with ctx's error.
@@ -87,7 +91,9 @@ func (p *Pacer) accepted(header http.Header) {
 	defer p.mu.Unlock()
 	switch {
 	case err == nil && limit > 0:
-		p.interval = paceInterval(limit)
+		p.interval = paceInterval(float64(limit))
+	case err == nil && limit == 0:
+		p.interval = paceInterval(slowKeyLimit)
 	case p.refused:
 		// There is a limit after all, such as a proxy's.
 		p.interval = paceInterval(defaultKeyLimit)

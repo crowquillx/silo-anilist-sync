@@ -117,9 +117,9 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 	if incremental {
 		entries = entriesChangedSince(entries, time.Unix(key.sinceUnix, 0))
 	}
-	// Silo's cursor moves past these entries, and an incremental import does
-	// not read them again until they change. So what is read must be placed
-	// with checked mappings, not with an old copy that may lack an episode.
+	// Once Silo's cursor is past these entries, an incremental import does not
+	// read them again until they change. So they are placed with mappings just
+	// checked, or else the cursor stays; see preparedImport.unconfirmed.
 	// With nothing to place, no mappings are needed.
 	mappings := func(context.Context) (mapping.Catalog, error) { return mapping.Catalog{}, nil }
 	if slices.ContainsFunc(entries, func(entry anilist.ListEntry) bool {
@@ -128,13 +128,16 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 		mappings = s.mappings.Checked
 	}
 	prepared, err := s.importCache().prepare(ctx, key, func(dataset mapping.Catalog) *preparedImport {
+		unconfirmed := dataset.ReverseUnconfirmed()
 		if ratings {
 			states := ratingStates(snapshot.entries, dataset)
-			return &preparedImport{states: states, summary: importSummary{full: true, entries: len(snapshot.entries), ratings: states.len()}}
+			// Every import of ratings reads the whole list again.
+			return &preparedImport{states: states, unconfirmed: unconfirmed, summary: importSummary{full: true, entries: len(snapshot.entries), ratings: states.len()}}
 		}
 		states, unmapped, shokoSkipped := watchedStates(entries, dataset, shokoShows)
-		return &preparedImport{states: states, summary: importSummary{
+		return &preparedImport{states: states, unconfirmed: unconfirmed, summary: importSummary{
 			full: !incremental, entries: len(entries), states: states.len(), unmapped: unmapped, shokoSkipped: shokoSkipped,
+			again: unconfirmed != nil,
 		}}
 	}, mappings)
 	if err != nil {
@@ -148,8 +151,10 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 	}
 	end := min(total, offset+pageSize)
 	response := &pluginv1.WatchSyncListRemoteStateResponse{
-		Items:            prepared.states.page(offset, end),
-		CompleteSnapshot: !incremental,
+		Items: prepared.states.page(offset, end),
+		// A title missing from a complete snapshot of ratings lost its rating,
+		// so one that newer mappings may add must not look missing.
+		CompleteSnapshot: !incremental && !(ratings && prepared.unconfirmed != nil),
 	}
 	if end < total {
 		response.NextPageToken = formatPageToken(snapshot.fetchedAt, end)
@@ -162,6 +167,11 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 		// next traversal sees every entry updated at or after this snapshot.
 		response.NextCursor = formatImportCursor(snapshot.fetchedAt)
 		response.Warnings = append(unmappedWarnings(prepared.summary.unmapped), shokoSkippedWarnings(prepared.summary.shokoSkipped)...)
+		if prepared.unconfirmed != nil {
+			// Silo imports the items and keeps its cursor when none is given.
+			response.NextCursor = ""
+			response.Warnings = append(response.Warnings, fmt.Sprintf("These entries are read again at the next sync: %v", prepared.unconfirmed))
+		}
 	}
 	s.status.recordImport(ctx, userID, prepared.summary, ratings)
 	s.importCache().finished(prepared)
@@ -463,6 +473,9 @@ type preparedImport struct {
 	key     preparedKey
 	states  *packedStates
 	summary importSummary
+	// unconfirmed is set when newer mappings may place more of the entries.
+	// Silo's cursor must not move past them then.
+	unconfirmed error
 	// finishedAt is when the last page was served, or zero when another page
 	// was served since. importCache.mu guards it.
 	finishedAt time.Time

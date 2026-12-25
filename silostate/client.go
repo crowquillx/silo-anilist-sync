@@ -40,6 +40,15 @@ type Error struct {
 
 func (e *Error) Error() string { return e.message }
 
+// RefusedError is a RateLimited Error with the wait Silo asks for.
+type RefusedError struct {
+	Err        *Error
+	RetryAfter time.Duration
+}
+
+func (e *RefusedError) Error() string { return e.Err.Error() }
+func (e *RefusedError) Unwrap() error { return e.Err }
+
 type Config struct {
 	BaseURL   string
 	APIKey    string
@@ -260,7 +269,7 @@ func (c *Client) fetch(ctx context.Context, profile, address, purpose string, li
 	case http.StatusForbidden:
 		return response.StatusCode, response.Header, nil, &Error{PermissionDenied, "Silo denied " + purpose + " for the selected profile"}
 	case http.StatusTooManyRequests:
-		return response.StatusCode, response.Header, nil, &Error{RateLimited, "Silo " + purpose + " reached its request limit; try again"}
+		return response.StatusCode, response.Header, nil, &RefusedError{&Error{RateLimited, "Silo " + purpose + " reached its request limit; try again"}, retryAfter(response.Header, time.Now())}
 	default:
 		if response.StatusCode >= 500 || response.StatusCode == http.StatusRequestTimeout {
 			return response.StatusCode, response.Header, nil, &Error{Temporary, "Silo " + purpose + " is temporarily unavailable"}

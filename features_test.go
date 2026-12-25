@@ -244,8 +244,9 @@ func TestMovieRatingExport(t *testing.T) {
 			t.Fatalf("result %d = %v", i, result)
 		}
 	}
+	// Both events concern one film, so only its final score is written.
 	mutations := fake.mutations()
-	if len(mutations) != 2 || mutations[0].Variables["scoreRaw"] != float64(80) || mutations[1].Variables["scoreRaw"] != float64(0) {
+	if len(mutations) != 1 || mutations[0].Variables["scoreRaw"] != float64(0) {
 		t.Fatalf("mutations = %#v", mutations)
 	}
 	state, accounts := srv.status.snapshot(context.Background())

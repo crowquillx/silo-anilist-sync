@@ -42,7 +42,7 @@
           "tvdb"
         ],
         "scrobble_playback": true,
-        "max_batch_size": 10,
+        "max_batch_size": 12,
         "import_ratings": true,
         "export_ratings": true,
         "rating_export_requires_watched": [
@@ -90,7 +90,7 @@
           "tvdb"
         ],
         "scrobble_playback": true,
-        "max_batch_size": 10,
+        "max_batch_size": 12,
         "import_ratings": true,
         "export_ratings": true,
         "rating_export_requires_watched": [

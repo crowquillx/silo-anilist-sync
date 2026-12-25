@@ -24,17 +24,27 @@ type Catalog struct {
 	arm          *ARMClient
 	aniBridgeErr error
 	animeListErr error
-	unchecked    bool
+	// aniBridgeOld and animeListOld are set while that file is not known to
+	// be current.
+	aniBridgeOld error
+	animeListOld error
 }
 
-// Unchecked reports whether a check for newer files was still to finish, or
-// had failed, when the catalog was made, so what it lacks may be in the next
-// one. See Client.Checked.
-func (c Catalog) Unchecked() bool { return c.unchecked }
+// Unconfirmed returns a temporary error unless AniBridge and Anime-Lists were
+// both current minutes before the catalog was made. Until then a newer file
+// may map what the catalog lacks. See Client.Checked.
+func (c Catalog) Unconfirmed() error {
+	if c.aniBridgeOld != nil {
+		return c.aniBridgeOld
+	}
+	return c.animeListOld
+}
 
-// WithoutARM is the catalog without the ARM fallback. While a check is not
-// done it tells an answer of the mapping files from ARM's guess for an
-// episode that a newer file may place.
+// ReverseUnconfirmed is Unconfirmed for imports, which Anime-Lists is not
+// used for.
+func (c Catalog) ReverseUnconfirmed() error { return c.aniBridgeOld }
+
+// WithoutARM is the catalog without the ARM fallback.
 func (c Catalog) WithoutARM() Catalog {
 	c.arm = nil
 	return c
@@ -294,7 +304,7 @@ type sourceState struct {
 	lastErr   error
 	lastErrAt time.Time
 	retryAt   time.Time
-	// recheck makes a check due though loadedAt is not maxAge ago.
+	// recheck makes a check due before loadedAt is maxAge ago.
 	recheck bool
 }
 
@@ -408,13 +418,13 @@ func NewClient(httpClient *http.Client) *Client {
 func (c *Client) Dataset(ctx context.Context) (Catalog, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.await(ctx, c.startDue)
-	return c.catalog()
+	now := c.clock()
+	c.await(ctx, func() bool { return c.startDue(now, false) })
+	return c.catalog(now)
 }
 
-// due reports whether a dataset should be downloaded now.
-func (c *Client) due(s sourceState) bool {
-	now := c.clock()
+// due reports whether a dataset should be downloaded at the given time.
+func (c *Client) due(s sourceState, now time.Time) bool {
 	fresh := !s.recheck && !s.loadedAt.IsZero() && now.Sub(s.loadedAt) < c.maxAge
 	return !fresh && !now.Before(s.retryAt)
 }
@@ -429,8 +439,8 @@ func (c *Client) clock() time.Time {
 // catalog builds the catalog from what is loaded. A dataset that never
 // loaded contributes a temporary error, so events wait for it rather than
 // being rejected for a mapping that may exist. animap is optional: without
-// it every lookup goes to the fallbacks.
-func (c *Client) catalog() (Catalog, error) {
+// it every lookup goes to the fallbacks. now is when the request began.
+func (c *Client) catalog(now time.Time) (Catalog, error) {
 	var aniBridgeErr, animeListErr error
 	if c.dataset == nil {
 		aniBridgeErr = &TemporaryError{Err: errOrUnavailable(c.aniBridge.lastErr, "AniBridge mappings are not loaded")}
@@ -447,8 +457,8 @@ func (c *Client) catalog() (Catalog, error) {
 	}
 	return Catalog{
 		AniBridge: c.dataset, AnimeLists: c.animeLists, animap: animap, arm: c.arm,
-		aniBridgeErr: aniBridgeErr, animeListErr: animeListErr, 
-		unchecked: c.checking() || c.aniBridge.undecided(c.clock()) || c.animeList.undecided(c.clock()),
+		aniBridgeErr: aniBridgeErr, animeListErr: animeListErr,
+		aniBridgeOld: c.aniBridge.unconfirmed(now), animeListOld: c.animeList.unconfirmed(now),
 	}, nil
 }
 

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func catalogClient(t *testing.T, handler http.HandlerFunc) *Client {
@@ -96,13 +97,27 @@ func TestCatalogErrorsAreSafe(t *testing.T) {
 			_, _ = w.Write([]byte("private key body"))
 		})
 		_, _, err := client.FileNames(context.Background(), "e1")
-		siloErr, ok := err.(*Error)
-		if !ok || siloErr.Kind != kind {
+		var siloErr *Error
+		if !errors.As(err, &siloErr) || siloErr.Kind != kind {
 			t.Errorf("status %d: err=%v", status, err)
 			continue
 		}
 		if msg := siloErr.Error(); msg == "" || strings.Contains(msg, "private") || strings.Contains(msg, "key body") {
 			t.Errorf("status %d: unsafe message %q", status, msg)
+		}
+	}
+}
+
+func TestRefusalTellsWhenToTryAgain(t *testing.T) {
+	for header, want := range map[string]time.Duration{"3": 3 * time.Second, "": unknownRetryAfter} {
+		client := catalogClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", header)
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+		_, _, err := client.FileNames(context.Background(), "e1")
+		var refused *RefusedError
+		if !errors.As(err, &refused) || refused.RetryAfter != want {
+			t.Errorf("Retry-After %q: err = %#v", header, err)
 		}
 	}
 }

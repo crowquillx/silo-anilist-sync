@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -29,6 +31,14 @@ const (
 	// keepAliveKey is never written, so reading it costs Silo little.
 	keepAliveKey = "keep-alive.v1"
 )
+
+// errShokoIndexOutdated means a saved index is intact but no longer usable:
+// too old, from the future, or written by another version of the plugin.
+var errShokoIndexOutdated = errors.New("saved Shoko index is out of date")
+
+// shokoFilesMu keeps a file from being replaced between pruneShokoIndexes
+// finding it old and removing it.
+var shokoFilesMu sync.Mutex
 
 // savedShokoIndex is the JSON form of a shokoIndex. A checksum line follows
 // it in the file.
@@ -102,7 +112,10 @@ func saveShokoIndex(dir, key string, index *shokoIndex, now time.Time) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp.Name(), shokoIndexPath(dir, key)); err != nil {
+	shokoFilesMu.Lock()
+	err = os.Rename(tmp.Name(), shokoIndexPath(dir, key))
+	shokoFilesMu.Unlock()
+	if err != nil {
 		return err
 	}
 	pruneShokoIndexes(dir, now)
@@ -114,7 +127,13 @@ func saveShokoIndex(dir, key string, index *shokoIndex, now time.Time) error {
 func loadShokoIndex(dir, key string, now time.Time) (*shokoIndex, error) {
 	file, err := os.ReadFile(shokoIndexPath(dir, key))
 	if err != nil {
-		return nil, err
+		// The caller logs the error, so leave out the path: it names the
+		// connection.
+		var pathErr *fs.PathError
+		if errors.As(err, &pathErr) {
+			err = pathErr.Err
+		}
+		return nil, fmt.Errorf("read saved Shoko index: %w", err)
 	}
 	end := bytes.LastIndexByte(file, '\n')
 	if end < 0 || !bytes.Equal(file[end+1:], shokoIndexChecksum(key, file[:end])) {
@@ -125,10 +144,10 @@ func loadShokoIndex(dir, key string, now time.Time) (*shokoIndex, error) {
 		return nil, err
 	}
 	if saved.Format != shokoIndexFormat {
-		return nil, fmt.Errorf("saved Shoko index has format %d", saved.Format)
+		return nil, errShokoIndexOutdated
 	}
 	if saved.BuiltAt.After(now) || now.Sub(saved.BuiltAt) >= shokoIndexUsable {
-		return nil, errors.New("saved Shoko index is out of date")
+		return nil, errShokoIndexOutdated
 	}
 	index := newShokoIndex()
 	index.builtAt = saved.BuiltAt
@@ -150,8 +169,15 @@ func loadShokoIndex(dir, key string, now time.Time) (*shokoIndex, error) {
 }
 
 // pruneShokoIndexes removes files too old to hold a usable index, including
-// unfinished ones, and the oldest beyond maxShokoIndexes.
+// unfinished ones, and the oldest beyond maxShokoIndexes. It runs at start,
+// since a server without a verified connection never saves another index, and
+// after each save.
 func pruneShokoIndexes(dir string, now time.Time) {
+	if dir == "" {
+		return
+	}
+	shokoFilesMu.Lock()
+	defer shokoFilesMu.Unlock()
 	paths, _ := filepath.Glob(filepath.Join(dir, shokoIndexFilePrefix+"*"))
 	savedAt := make(map[string]time.Time, len(paths))
 	var kept []string

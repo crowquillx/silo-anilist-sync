@@ -144,7 +144,7 @@ func TestManifestAdvertisesWatchedImportAndDeviceCodeConfiguration(t *testing.T)
 		descriptor := capability.GetWatchSyncProvider()
 		if !descriptor.GetImportWatched() || !descriptor.GetScrobblePlayback() ||
 			!descriptor.GetImportRatings() || !descriptor.GetExportRatings() || descriptor.GetSyncDropped() ||
-			descriptor.GetMaxBatchSize() != 10 {
+			descriptor.GetMaxBatchSize() != 12 {
 			t.Fatalf("%s descriptor = %#v", capability.GetId(), descriptor)
 		}
 		requiresWatched := descriptor.GetRatingExportRequiresWatched()
@@ -401,15 +401,11 @@ func TestOnlyExistingEntriesAppliesMixedTargets(t *testing.T) {
 			return
 		}
 		queries++
+		entry := map[string]any{"id": 11, "progress": 1, "status": "CURRENT"}
 		if request.Variables["id"] == float64(10) {
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Media": map[string]any{
-				"episodes": 12, "mediaListEntry": nil,
-			}}})
-			return
+			entry = nil
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Media": map[string]any{
-			"episodes": 12, "mediaListEntry": map[string]any{"id": 11, "progress": 1, "status": "CURRENT"},
-		}}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Media": map[string]any{"episodes": 12, "mediaListEntry": entry}}})
 	}))
 	defer upstream.Close()
 	client := anilist.NewClient("token", upstream.Client())

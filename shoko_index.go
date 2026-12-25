@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"log/slog"
 	"sort"
 	"strings"
@@ -22,11 +23,12 @@ const (
 	shokoIndexUsable = 24 * time.Hour
 	// shokoIndexBuildTimeout bounds one reading of a profile's catalog. At
 	// the 10 requests a second that readings with a standard API key keep to,
-	// it is enough for 180,000 requests. 2,000 series take about 7,800 (13
-	// minutes) when most are ordinary, 21,000 (35 minutes) when most are VFS
-	// shows, and 158,000 (4.4 hours) when Silo also numbers those another way
-	// and hides file names from the profile. It stays under shokoIndexFresh,
-	// so a reading ends before the next is due.
+	// it is enough for 180,000 requests. Read series by series, as when Silo
+	// has no listing for the key, 2,000 series take about 7,800 (13 minutes)
+	// when most are ordinary, 21,000 (35 minutes) when most are VFS shows, and
+	// 158,000 (4.4 hours) when Silo also numbers those another way and hides
+	// file names from the profile. It stays under shokoIndexFresh, so a
+	// reading ends before the next is due.
 	shokoIndexBuildTimeout = 5 * time.Hour
 	// shokoIndexRetry is how long a failed reading waits before the next.
 	shokoIndexRetry = 5 * time.Minute
@@ -438,8 +440,13 @@ func (c *shokoIndexCache) get(ctx context.Context, key string, read func(context
 		c.evictLocked()
 		entry = &shokoIndexEntry{}
 		if c.dir != "" {
-			// No usable file is the same as no index: a reading starts.
-			entry.index, _ = loadShokoIndex(c.dir, key, now)
+			// No usable file is the same as no index: a reading starts. An
+			// absent or outdated file is normal, a damaged one is not.
+			var err error
+			entry.index, err = loadShokoIndex(c.dir, key, now)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, errShokoIndexOutdated) {
+				slog.Warn("the saved Shoko episode index could not be used, so the catalog is read again", "error", err)
+			}
 		}
 		c.entries[key] = entry
 	}
@@ -548,7 +555,7 @@ func (s *server) importShokoIndex(ctx context.Context, auth *pluginv1.WatchSyncA
 	cache := s.shokoIndexCache()
 	client := silostate.NewClient(config).Paced(cache.pacer(config))
 	return cache.get(ctx, siloConnectionKey(config), func(ctx context.Context) (*shokoIndex, error) {
-		return buildShokoIndex(ctx, client, cache.now())
+		return buildShokoIndex(ctx, &listedCatalog{Client: client}, cache.now())
 	})
 }
 
