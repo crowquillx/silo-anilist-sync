@@ -14,8 +14,7 @@ import (
 // maxAnimePerRead is how many anime one page read covers. Those already on the
 // list stay locked until written, so it also bounds how long a play that
 // finishes meanwhile waits: one read and twelve paced writes, well under
-// Silo's 120 s call deadline. Two reads cover a full batch of max_batch_size
-// events.
+// Silo's 120 s call deadline.
 const maxAnimePerRead = 12
 
 // errDeferred marks an anime the call has no time left for.
