@@ -65,6 +65,7 @@ func (s *server) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncLis
 		}, nil
 	}
 	auth := req.GetContext()
+	s.retries.useCredentials(auth.GetCapabilityId(), auth.GetCredentials())
 	// A verified connection first learns the profile's Shoko VFS shows, so
 	// no state lands on a VFS show by its TVDB, TMDB or IMDb numbering.
 	var shokoShows *shokoIndex

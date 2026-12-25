@@ -350,3 +350,75 @@ func TestUnmappedWarningFitsSiloLimit(t *testing.T) {
 		t.Fatalf("warnings = %q", huge)
 	}
 }
+
+func TestSettledPlaysAreBoundedAndExpire(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	store := &memoryStore{}
+	pending := pendingWith(store)
+	pending.now = func() time.Time { return now }
+	ctx := context.Background()
+	key := func(i int) string { return fmt.Sprintf("12345678:00000000-0000-4000-8000-%012d", i) }
+	var keys []string
+	for i := range maxPendingEntries + maxSettledEntries {
+		keys = append(keys, key(i))
+	}
+	pending.add(ctx, keys[:maxPendingEntries])
+	pending.settle(ctx, []string{key(-1)})
+	now = now.Add(time.Second)
+	pending.settle(ctx, keys[maxPendingEntries:])
+	if size := len(store.values[pendingStateKey]); size > 200<<10 {
+		t.Fatalf("both sets take %d bytes, too close to Silo's 256 KiB limit", size)
+	}
+	if pending.isSettled(ctx, key(-1)) || !pending.isSettled(ctx, keys[len(keys)-1]) {
+		t.Fatal("the oldest settled play beyond the limit must go, the newest stay")
+	}
+
+	// A version without retries reads the pending plays and ignores the rest.
+	var older struct {
+		Entries map[string]int64 `json:"entries"`
+	}
+	if err := json.Unmarshal(store.values[pendingStateKey], &older); err != nil || len(older.Entries) != maxPendingEntries {
+		t.Fatalf("%d entries, err = %v", len(older.Entries), err)
+	}
+
+	now = now.Add(pendingMaxAge + time.Second)
+	restarted := pendingWith(store)
+	restarted.now = pending.now
+	if restarted.isSettled(ctx, keys[len(keys)-1]) {
+		t.Fatal("a settled play must be forgotten after pendingMaxAge")
+	}
+}
+
+func TestStateOfAVersionWithoutSettledPlaysIsRead(t *testing.T) {
+	ctx := context.Background()
+	store := &memoryStore{values: map[string][]byte{pendingStateKey: fmt.Appendf(nil, `{"entries":{"7:a":%d}}`, time.Now().Unix())}}
+	pending := pendingWith(store)
+	if !pending.has(ctx, "7:a") || pending.isSettled(ctx, "7:a") {
+		t.Fatal("the play must be pending")
+	}
+	pending.settle(ctx, []string{"7:a"})
+	if restarted := pendingWith(store); restarted.has(ctx, "7:a") || !restarted.isSettled(ctx, "7:a") {
+		t.Fatal("the play must be settled after a restart")
+	}
+}
+
+// Silo's state can be unreadable when a retry ends.
+func TestPlaySettledBeforeTheStateWasReadStaysSettled(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	store := &memoryStore{}
+	pendingWith(store).add(ctx, []string{"7:a"})
+	store.readErr = errors.New("unavailable")
+	pending := pendingWith(store)
+	pending.now = func() time.Time { return now }
+	pending.settle(ctx, []string{"7:a"})
+	store.readErr = nil
+	now = now.Add(pendingLoadInterval)
+	pending.add(ctx, []string{"7:b"})
+	if pending.has(ctx, "7:a") || !pending.isSettled(ctx, "7:a") {
+		t.Fatal("reading the state must not bring the play back")
+	}
+	if restarted := pendingWith(store); !restarted.isSettled(ctx, "7:a") || !restarted.has(ctx, "7:b") {
+		t.Fatal("both changes must have been saved")
+	}
+}
