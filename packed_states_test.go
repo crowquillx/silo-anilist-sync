@@ -258,7 +258,7 @@ func TestExpansionWithoutItsListIsNotKept(t *testing.T) {
 		srv.imports.lists[7] = &listSnapshot{fetchedAt: old.fetchedAt.Add(time.Minute)}
 		states, _, _ := watchedStates(old.entries, dataset, nil)
 		return &preparedImport{states: states}
-	}, srv.mappings)
+	}, srv.mappings.Dataset)
 	if err != nil || prepared.states.len() != 4 {
 		t.Fatalf("prepared = %v, err = %v", prepared, err)
 	}

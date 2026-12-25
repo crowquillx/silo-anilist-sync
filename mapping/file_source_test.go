@@ -2,8 +2,11 @@ package mapping
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,8 +15,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func checksum(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
 
 const (
 	bridgeOld = `{"$meta":{"schema_version":"3.0.3"},"tmdb_movie:1":{"anilist:2":{"1":"1"}}}`
@@ -372,9 +381,9 @@ func TestFilesDownloadBesideEachOther(t *testing.T) {
 	})
 	client := host.client(dir, fileTestStart.Add(25*time.Hour))
 	parse := client.animeList.parse
-	client.animeList.parse = func(data []byte) (func() int, error) {
+	client.animeList.parse = func(r io.Reader) (func() int, error) {
 		<-bridgeAsked // the saved Anime-Lists is read only after the AniBridge download began
-		return parse(data)
+		return parse(r)
 	}
 	client.stallTimeout = time.Second
 	movieTarget(t, client)
@@ -442,4 +451,348 @@ func TestDownloadFailsOnlyWhenItStalls(t *testing.T) {
 	if status := client.Status()[1]; !strings.Contains(status.LastError, "sent nothing for") {
 		t.Fatalf("stalled download: %+v", status)
 	}
+}
+
+func TestLoadSavedStartsTheDueCheck(t *testing.T) {
+	host := newFileHost(t)
+	dir := savedDir(t, host)
+	client := host.client(dir, fileTestStart.Add(25*time.Hour))
+	client.LoadSaved()
+	waitForRefresh(client)
+	if host.unchanged.Load() != 2 {
+		t.Fatalf("checks = %d before any request, want both files checked", host.unchanged.Load())
+	}
+}
+
+// resolvesNewTitle asks through Checked for a title only bridgeWithTitle has.
+func resolvesNewTitle(t *testing.T, client *Client, ctx context.Context) (bool, error) {
+	t.Helper()
+	held, err := client.Dataset(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !held.Unchecked() {
+		t.Fatal("a copy whose check is due counts as checked")
+	}
+	catalog, err := client.Checked(ctx)
+	if err != nil {
+		return false, err
+	}
+	targets, err := catalog.Resolve(ctx, "tmdb", "9", -1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(targets) == 1, nil
+}
+
+const bridgeWithTitle = `{"$meta":{"schema_version":"3.0.4"},"tmdb_movie:1":{"anilist:2":{"1":"1"}},"tmdb_movie:9":{"anilist:9":{"1":"1"}}}`
+
+func TestCheckedFindsWhatTheSavedCopyLacks(t *testing.T) {
+	for _, age := range []time.Duration{2, 6, 8} {
+		host := newFileHost(t)
+		dir := savedDir(t, host)
+		host.set(bridgeWithTitle, nil)
+		client := host.client(dir, fileTestStart.Add(age*24*time.Hour))
+		// The check may be done before the first request, so stop it there.
+		release := make(chan struct{})
+		host.set(bridgeWithTitle, func(http.ResponseWriter, *http.Request) bool { <-release; return false })
+		if age < 7 {
+			if catalog, err := client.Dataset(context.Background()); err != nil || !catalog.Unchecked() {
+				t.Fatalf("%d days: unchecked = %v, %v", age, catalog.Unchecked(), err)
+			}
+		}
+		close(release)
+		catalog, err := client.Checked(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if targets, _ := catalog.Resolve(context.Background(), "tmdb", "9", -1, 1); len(targets) != 1 || catalog.Unchecked() {
+			t.Fatalf("%d days: targets = %v, unchecked = %v", age, targets, catalog.Unchecked())
+		}
+	}
+}
+
+// A download that never ends in time asks for one more try. Once a check has
+// failed, also in an earlier process, the held copy is the answer.
+func TestCheckedDoesNotWaitForEver(t *testing.T) {
+	host := newFileHost(t)
+	dir := savedDir(t, host)
+	now := fileTestStart.Add(6 * 24 * time.Hour)
+	release := make(chan struct{})
+	host.set(bridgeWithTitle, func(w http.ResponseWriter, r *http.Request) bool {
+		<-release
+		return offline(w, r)
+	})
+	short := func() context.Context {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	client := host.client(dir, now)
+	var temporary *TemporaryError
+	if _, err := resolvesNewTitle(t, client, short()); !errors.As(err, &temporary) {
+		t.Fatalf("error while the download runs = %v, want a TemporaryError", err)
+	}
+	close(release)
+	waitForRefresh(client)
+	if catalog, err := client.Checked(context.Background()); err != nil || catalog.Unchecked() {
+		t.Fatalf("after a failed check: unchecked = %v, %v; want the held copy as the answer", catalog.Unchecked(), err)
+	}
+
+	hang := make(chan struct{})
+	defer close(hang)
+	host.set(bridgeWithTitle, func(http.ResponseWriter, *http.Request) bool { <-hang; return true })
+	for range 2 {
+		restarted := host.client(dir, now)
+		if mapped, err := resolvesNewTitle(t, restarted, short()); mapped || err != nil {
+			t.Fatalf("after a restart: mapped = %v, %v; want the held copy as the answer", mapped, err)
+		}
+	}
+}
+
+func TestSuccessfulCheckForgetsAnEarlierFailure(t *testing.T) {
+	host := newFileHost(t)
+	dir := savedDir(t, host)
+	host.set(bridgeOld, offline)
+	client := host.client(dir, fileTestStart.Add(25*time.Hour))
+	client.LoadSaved()
+	waitForRefresh(client)
+	file := filepath.Join(dir, "anibridge.json")
+	if !readMeta(t, file).CheckFailed {
+		t.Fatal("the failed check was not saved")
+	}
+	host.set(bridgeOld, nil)
+	client = host.client(dir, fileTestStart.Add(26*time.Hour))
+	client.LoadSaved()
+	waitForRefresh(client)
+	if meta := readMeta(t, file); meta.CheckFailed || !meta.CheckedAt.Equal(fileTestStart.Add(26*time.Hour)) {
+		t.Fatalf("meta = %+v", meta)
+	}
+}
+
+func TestDownloadReplacesTheSavedFileInOneStep(t *testing.T) {
+	host := newFileHost(t)
+	dir := savedDir(t, host)
+	half, release := make(chan struct{}), make(chan struct{})
+	host.set(bridgeNew, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/lists" {
+			return false
+		}
+		_, _ = w.Write([]byte(bridgeNew[:40]))
+		w.(http.Flusher).Flush()
+		close(half)
+		<-release
+		_, _ = w.Write([]byte(bridgeNew[40:]))
+		return true
+	})
+	client := host.client(dir, fileTestStart.Add(25*time.Hour))
+	client.LoadSaved()
+	<-half
+	saved := func() string {
+		data, err := os.ReadFile(filepath.Join(dir, "anibridge.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	if got := saved(); got != bridgeOld {
+		t.Fatalf("saved file during the download = %s", got)
+	}
+	close(release)
+	waitForRefresh(client)
+	if got := saved(); got != bridgeNew {
+		t.Fatalf("saved file after the download = %s", got)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(left) != 0 {
+		t.Fatalf("temporary files left: %v", left)
+	}
+}
+
+func TestFailedSaveIsTriedAgain(t *testing.T) {
+	host := newFileHost(t)
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.WriteFile(dir, nil, 0o600); err != nil { // a file where the directory belongs
+		t.Fatal(err)
+	}
+	now := fileTestStart
+	client := host.client(dir, now)
+	client.now = func() time.Time { return now }
+	movieTarget(t, client)
+	waitForRefresh(client)
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(25 * time.Hour)
+	movieTarget(t, client)
+	waitForRefresh(client)
+	if host.unchanged.Load() != 0 || host.plain.Load() != 4 {
+		t.Fatalf("unchanged = %d, full downloads = %d; want the unsaved files downloaded again", host.unchanged.Load(), host.plain.Load())
+	}
+	host.set("", offline)
+	if got := movieTarget(t, host.client(dir, now)); got != 2 {
+		t.Fatalf("target after a restart = %d", got)
+	}
+}
+
+func TestLeftoverTemporaryFilesAreRemoved(t *testing.T) {
+	host := newFileHost(t)
+	dir := savedDir(t, host)
+	old := time.Now().Add(-staleTemporary - time.Minute)
+	for name, stays := range map[string]bool{
+		"anibridge.json-1.tmp": false, "anibridge.json.meta-2.tmp": false, "anime-list.xml-3.tmp": false,
+		"animap-4.json.tmp": true, "other.tmp": true, "anibridge.json-5.txt": true,
+		"anibridge.json-new.tmp": true, // still being written, by a process that is being replaced
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if name != "anibridge.json-new.tmp" {
+			if err := os.Chtimes(path, old, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+		defer func() {
+			if _, err := os.Stat(path); (err == nil) != stays {
+				t.Errorf("%s: stat = %v, want kept = %v", name, err, stays)
+			}
+		}()
+	}
+	client := host.client(dir, fileTestStart)
+	client.LoadSaved()
+	waitForRefresh(client)
+}
+
+func TestReceiveStopsAtTheSizeLimit(t *testing.T) {
+	source := &fileSource{parse: func(r io.Reader) (func() int, error) {
+		_, _ = io.ReadFull(r, make([]byte, 10)) // a parser may stop early
+		return func() int { return 1 }, nil
+	}}
+	zeros := readerFunc(func(p []byte) (int, error) { return len(p), nil })
+	if _, _, err := source.receive(io.LimitReader(zeros, maxMappingsSize)); err != nil {
+		t.Fatalf("a file of the largest size: %v", err)
+	}
+	if _, _, err := source.receive(zeros); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("an endless file: %v", err)
+	}
+}
+
+// savedAnimap is a client whose state directory holds every dataset. Its
+// animap read waits for release.
+func savedAnimap(t *testing.T, host *fileHost, dir string) (client *Client, release chan struct{}, reads *atomic.Int32) {
+	t.Helper()
+	file := animapFixture
+	if err := os.WriteFile(filepath.Join(dir, animapFile), []byte(file), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAnimapMeta(dir, animapMeta{Tag: "v1", SHA256: checksum([]byte(file))}); err != nil {
+		t.Fatal(err)
+	}
+	client = host.client(dir, fileTestStart)
+	client.ConfigureAnimap("https://animap.invalid/animap.json", dir)
+	release, reads = make(chan struct{}), new(atomic.Int32)
+	client.readAnimap = func(dir string) (*animapIndex, animapMeta, error) {
+		reads.Add(1)
+		<-release
+		return loadAnimap(dir)
+	}
+	return client, release, reads
+}
+
+func hasAnimap(t *testing.T, catalog Catalog, err error) bool {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets, ok := catalog.ResolveAnimap("tvdb", "500", 1, 1)
+	return ok && len(targets) == 1 && targets[0].AniListID == 1000
+}
+
+// The first request of a process starts the read of animap's saved copy and
+// waits for it, though WarmAnimap never ran and the other files are ready.
+func TestFirstRequestWaitsForSavedAnimap(t *testing.T) {
+	host := newFileHost(t)
+	dir := savedDir(t, host)
+	synctest.Test(t, func(t *testing.T) {
+		client, release, reads := savedAnimap(t, host, dir)
+		answered := make(chan bool, 2)
+		for _, ask := range []func(context.Context) (Catalog, error){client.Dataset, client.Checked} {
+			go func() {
+				catalog, err := ask(context.Background())
+				answered <- hasAnimap(t, catalog, err)
+			}()
+		}
+		synctest.Wait()
+		if len(answered) != 0 {
+			t.Fatal("a request was answered before animap's saved copy was read")
+		}
+		if client.aniBridge.running || !client.aniBridge.held() || !client.animeList.held() {
+			t.Fatal("the other files should be ready")
+		}
+		// A request about to run out of time does not wait for it.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if catalog, err := client.Dataset(ctx); hasAnimap(t, catalog, err) {
+			t.Fatal("animap cannot be loaded yet")
+		}
+		close(release)
+		if !<-answered || !<-answered {
+			t.Fatal("answered without animap")
+		}
+		if reads.Load() != 1 {
+			t.Fatalf("reads = %d", reads.Load())
+		}
+	})
+}
+
+func TestRequestsDoNotWaitForAnAnimapDownload(t *testing.T) {
+	host := newFileHost(t)
+	for name, prepare := range map[string]func(client *Client, dir string){
+		"off":     func(client *Client, dir string) { client.ConfigureAnimap("", dir) },
+		"no copy": func(_ *Client, dir string) { os.Remove(filepath.Join(dir, animapMetaFile)) },
+		"damaged": func(_ *Client, dir string) {
+			_ = os.WriteFile(filepath.Join(dir, animapFile), []byte(animapFixture[:500]), 0o600)
+		},
+	} {
+		client, release, reads := savedAnimap(t, host, savedDir(t, host))
+		prepare(client, client.stateDir)
+		if name != "off" {
+			close(release) // otherwise a read would hang
+		}
+		catalog, err := client.Dataset(context.Background())
+		if hasAnimap(t, catalog, err) {
+			t.Fatalf("%s: animap should not be loaded", name)
+		}
+		if name == "off" && reads.Load() != 0 {
+			t.Fatal("animap was read though it is off")
+		}
+	}
+}
+
+// Changing the URL drops a read that is under way and starts another.
+func TestReconfiguredAnimapIsReadAgain(t *testing.T) {
+	host := newFileHost(t)
+	dir := savedDir(t, host)
+	synctest.Test(t, func(t *testing.T) {
+		client, release, reads := savedAnimap(t, host, dir)
+		answered := make(chan bool)
+		go func() {
+			catalog, err := client.Dataset(context.Background())
+			answered <- hasAnimap(t, catalog, err)
+		}()
+		synctest.Wait()
+		client.ConfigureAnimap("https://mirror.invalid/animap.json", dir)
+		synctest.Wait()
+		if reads.Load() != 2 {
+			t.Fatalf("reads = %d, want one per URL", reads.Load())
+		}
+		close(release)
+		if !<-answered {
+			t.Fatal("answered without animap")
+		}
+		client.ConfigureAnimap("", dir)
+		if catalog, err := client.Dataset(context.Background()); hasAnimap(t, catalog, err) {
+			t.Fatal("animap answers though it was turned off")
+		}
+	})
 }

@@ -1,10 +1,10 @@
 package mapping
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -24,7 +24,13 @@ type Catalog struct {
 	arm          *ARMClient
 	aniBridgeErr error
 	animeListErr error
+	unchecked    bool
 }
+
+// Unchecked reports whether a check for newer files was still to finish when
+// the catalog was made, so what it lacks may be in the next one. See
+// Client.Checked.
+func (c Catalog) Unchecked() bool { return c.unchecked }
 
 // Reverse resolves completed AniList progress to catalog identities.
 //
@@ -250,7 +256,7 @@ type Client struct {
 	stateDir     string
 	stallTimeout time.Duration
 	// stepEnded is closed and replaced when a read or download of either
-	// file ends.
+	// file, or the read of animap's saved copy, ends.
 	stepEnded chan struct{}
 
 	// animap is off until ConfigureAnimap gives it a URL. WarmAnimap
@@ -265,6 +271,9 @@ type Client struct {
 	animapState     sourceState
 	animapLoadedAt  time.Time
 	animapDiskTried bool
+	// animapLoading is set while animap's saved copy is read.
+	animapLoading bool
+	readAnimap    func(dir string) (*animapIndex, animapMeta, error)
 }
 
 // sourceState tracks one downloaded dataset: when it loaded and, after a
@@ -350,10 +359,10 @@ func NewClient(httpClient *http.Client) *Client {
 		url: DefaultURL, animeListsURL: DefaultAnimeListsURL,
 		httpClient: httpClient, maxAge: 24 * time.Hour, now: time.Now,
 		animapMinRows: animapMinRows, stallTimeout: stallTimeout,
-		stepEnded: make(chan struct{}),
+		stepEnded: make(chan struct{}), readAnimap: loadAnimap,
 	}
-	client.aniBridge = fileSource{name: "AniBridge", file: "anibridge.json", parse: func(data []byte) (func() int, error) {
-		dataset, err := parseAniBridge(bytes.NewReader(data))
+	client.aniBridge = fileSource{name: "AniBridge", file: "anibridge.json", parse: func(r io.Reader) (func() int, error) {
+		dataset, err := parseAniBridge(r)
 		if err != nil {
 			return nil, err
 		}
@@ -362,7 +371,11 @@ func NewClient(httpClient *http.Client) *Client {
 			return dataset.entries
 		}, nil
 	}}
-	client.animeList = fileSource{name: "Anime-Lists", file: "anime-list.xml", parse: func(data []byte) (func() int, error) {
+	client.animeList = fileSource{name: "Anime-Lists", file: "anime-list.xml", parse: func(r io.Reader) (func() int, error) {
+		data, err := io.ReadAll(r)
+		if err != nil {
+			return nil, err
+		}
 		dataset, err := parseAnimeLists(data)
 		if err != nil {
 			return nil, err
@@ -385,23 +398,9 @@ func NewClient(httpClient *http.Client) *Client {
 // fail again. animap is not downloaded here: WarmAnimap keeps it current, and
 // the catalog uses whatever copy it holds.
 func (c *Client) Dataset(ctx context.Context) (Catalog, error) {
-	if deadline, ok := ctx.Deadline(); ok {
-		margin := min(replyMargin, time.Until(deadline)/10)
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-margin))
-		defer cancel()
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for ctx.Err() == nil && c.startDue() {
-		ended := c.stepEnded
-		c.mu.Unlock()
-		select {
-		case <-ended:
-		case <-ctx.Done():
-		}
-		c.mu.Lock()
-	}
+	c.await(ctx, c.startDue)
 	return c.catalog()
 }
 
@@ -440,7 +439,7 @@ func (c *Client) catalog() (Catalog, error) {
 	}
 	return Catalog{
 		AniBridge: c.dataset, AnimeLists: c.animeLists, animap: animap, arm: c.arm,
-		aniBridgeErr: aniBridgeErr, animeListErr: animeListErr,
+		aniBridgeErr: aniBridgeErr, animeListErr: animeListErr, unchecked: c.checking(),
 	}, nil
 }
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html/template"
 	"strconv"
+	"strings"
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -144,8 +145,12 @@ func savedMessage(saved string) string {
 	return ""
 }
 
+// uncheckedNotice is how long mapping data may go without a successful check
+// before the page says so.
+const uncheckedNotice = 7 * 24 * time.Hour
+
 // mappingPageRow describes one mapping dataset, adding a notice when it
-// never loaded.
+// never loaded or has long gone unchecked.
 func mappingPageRow(source mapping.SourceStatus, now time.Time, notices *[]notice) mappingRow {
 	row := mappingRow{Name: source.Name, Loaded: "Not yet", Entries: "–", Release: "–"}
 	if !source.LoadedAt.IsZero() {
@@ -163,9 +168,14 @@ func mappingPageRow(source mapping.SourceStatus, now time.Time, notices *[]notic
 	if !source.CheckedAt.IsZero() {
 		row.Problem = "Checked for a new release " + relative(source.CheckedAt, now) + "."
 	}
+	if !source.LoadedAt.IsZero() && !source.CheckedAt.IsZero() && now.Sub(source.CheckedAt) > uncheckedNotice {
+		row.Warn = true
+		*notices = append(*notices, notice{true, fmt.Sprintf("%s mapping data was last checked %s, so mappings of new shows may be missing or out of date.", source.Name, relative(source.CheckedAt, now))})
+	}
 	if source.LastError != "" {
 		row.Warn = true
-		row.Problem = fmt.Sprintf("Download failed %s: %s. Next attempt %s.", relative(source.ErrorAt, now), source.LastError, relative(source.RetryAt, now))
+		failed := fmt.Sprintf("Download failed %s: %s. Next attempt %s.", relative(source.ErrorAt, now), source.LastError, relative(source.RetryAt, now))
+		row.Problem = strings.TrimSpace(row.Problem + " " + failed)
 		if source.LoadedAt.IsZero() {
 			text := fmt.Sprintf("%s mapping data could not be downloaded, so exports that need it wait. Next attempt %s.", source.Name, relative(source.RetryAt, now))
 			if source.Name == "animap" {

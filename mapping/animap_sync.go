@@ -58,7 +58,9 @@ func (c *Client) ConfigureAnimap(rawURL, dir string) {
 	defer c.mu.Unlock()
 	if rawURL != c.animapURL {
 		c.animap, c.animapMeta, c.animapState = nil, animapMeta{}, sourceState{}
-		c.animapDiskTried = false
+		// A read for the old URL is no longer waited for or used.
+		c.animapDiskTried, c.animapLoading = false, false
+		c.signal()
 	}
 	c.animapURL, c.stateDir = rawURL, dir
 }
@@ -75,22 +77,17 @@ func (c *Client) WarmAnimap(ctx context.Context) {
 		c.mu.Unlock()
 		return
 	}
+	c.await(ctx, c.startAnimapLoad)
 	job := animapJob{
 		url: c.animapURL, dir: c.stateDir, client: c.httpClient, minRows: c.animapMinRows, now: c.clock,
 		held: c.animap != nil, heldMeta: c.animapMeta,
 	}
-	loadDisk := c.animap == nil && !c.animapDiskTried
-	c.animapDiskTried = true
+	unread := c.animapLoading || job.url == ""
 	c.mu.Unlock()
-
-	if loadDisk {
-		if index, meta, err := loadAnimap(job.dir); err == nil {
-			if !c.applyAnimap(job.url, index, meta) {
-				return
-			}
-			job.held, job.heldMeta = true, meta
-		}
+	if unread {
+		return
 	}
+
 	index, meta, err := job.fetch(ctx)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -111,16 +108,37 @@ func (c *Client) WarmAnimap(ctx context.Context) {
 	c.animapState.loaded(entries, c.clock())
 }
 
-// applyAnimap installs a copy read from disk, unless animap was reconfigured
-// meanwhile.
-func (c *Client) applyAnimap(url string, index *animapIndex, meta animapMeta) bool {
+// startAnimapLoad starts reading animap's saved copy, once, and reports
+// whether that read is still running. Requests wait for it, as animap answers
+// first and the other files, read from disk as well, are often ready sooner;
+// without it an import would place episodes elsewhere. They do not wait for
+// a download: without a saved copy the other sources answer until animap
+// first loads.
+func (c *Client) startAnimapLoad() bool {
+	if c.animapURL != "" && !c.animapDiskTried {
+		c.animapDiskTried = true
+		if c.stateDir != "" {
+			c.animapLoading = true
+			go c.loadAnimap(c.animapURL, c.stateDir)
+		}
+	}
+	return c.animapLoading
+}
+
+// loadAnimap installs animap's saved copy when there is a usable one, unless
+// animap was reconfigured meanwhile.
+func (c *Client) loadAnimap(url, dir string) {
+	index, meta, err := c.readAnimap(dir)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.animapURL != url {
-		return false
+	if c.animapURL != url || !c.animapLoading {
+		return
 	}
-	c.animap, c.animapMeta, c.animapLoadedAt = index, meta, c.clock()
-	return true
+	if err == nil {
+		c.animap, c.animapMeta, c.animapLoadedAt = index, meta, c.clock()
+	}
+	c.animapLoading = false
+	c.signal()
 }
 
 func (c *Client) animapDue() bool {

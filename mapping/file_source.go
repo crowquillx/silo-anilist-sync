@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -24,11 +25,14 @@ const (
 	stallTimeout = 30 * time.Second
 	// maxUnchecked is how long ago a copy may last have been current for a
 	// request to use it without waiting for the check. An episode a copy does
-	// not cover is rejected for good, so a very old one costs plays of new
-	// shows. animap, which answers first, is itself published weekly, so a
-	// week adds no new kind of staleness. When that check fails, the old copy
-	// is used all the same.
+	// not cover waits for the check anyway, see Checked; this bounds how old
+	// a placement changed since can be. animap, which answers first, is
+	// itself published weekly, so a week adds no new kind of staleness. When
+	// the check fails, the old copy is used all the same.
 	maxUnchecked = 7 * 24 * time.Hour
+	// staleTemporary is the age at which a temporary file is left over from
+	// a killed process. A download still writing its file is ended sooner.
+	staleTemporary = 2 * fileTimeout
 	// replyMargin is the time a request that gives up waiting keeps to
 	// answer Silo before its deadline.
 	replyMargin = 5 * time.Second
@@ -41,7 +45,7 @@ type fileSource struct {
 	name, file string
 	// parse reads a file and returns what installs it, which runs under the
 	// client's lock and returns the number of entries.
-	parse func(data []byte) (install func() int, err error)
+	parse func(r io.Reader) (install func() int, err error)
 	// meta describes the held copy; its SHA256 is empty while none is held.
 	meta fileMeta
 	// saved is set while the copy on disk is the held one.
@@ -60,6 +64,10 @@ type fileMeta struct {
 	SHA256    string    `json:"sha256"`
 	FetchedAt time.Time `json:"fetched_at"`
 	CheckedAt time.Time `json:"checked_at"`
+	// CheckFailed is set when a check failed since CheckedAt. It is kept over
+	// restarts, so a file that never downloads in time cannot hold back the
+	// same play or import at every sync.
+	CheckFailed bool `json:"check_failed,omitempty"`
 }
 
 func (s *fileSource) held() bool { return s.meta.SHA256 != "" }
@@ -70,102 +78,144 @@ func (s *fileSource) mustWait(now time.Time) bool {
 	return !s.held() || s.failures == 0 && !s.loadedAt.IsZero() && now.Sub(s.loadedAt) > maxUnchecked
 }
 
-// LoadSaved starts reading the saved AniBridge and Anime-Lists copies, so
-// they are ready when the first request needs them. It downloads nothing.
+// LoadSaved starts reading the saved AniBridge and Anime-Lists copies, and
+// then the checks that are due, so both are under way or done when the first
+// request needs them.
 func (c *Client) LoadSaved() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.startDue()
+}
+
+// Checked returns the mapping catalog once no check is due or running, for a
+// request that would otherwise act on something an old copy lacks. A check
+// that failed leaves the held copy as the answer. When ctx ends while a file
+// is still downloading, the error is temporary: the download goes on and the
+// next try finds it. If an earlier check failed too, the held copy is used
+// instead, so nothing waits for ever.
+func (c *Client) Checked(ctx context.Context) (Catalog, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.await(ctx, func() bool {
+		wait := c.startDue()
+		return wait || c.checking()
+	})
 	for _, source := range []*fileSource{&c.aniBridge, &c.animeList} {
-		c.startLoad(source)
+		if source.running && source.held() && !source.meta.CheckFailed {
+			return Catalog{}, &TemporaryError{Err: fmt.Errorf("a check for newer %s mappings is still running", source.name)}
+		}
+	}
+	return c.catalog()
+}
+
+// await waits, up to replyMargin before ctx's deadline, until wait returns
+// false. It is asked again whenever a step ends. The caller holds the
+// client's lock, which is released while waiting.
+func (c *Client) await(ctx context.Context, wait func() bool) {
+	if deadline, ok := ctx.Deadline(); ok {
+		margin := min(replyMargin, time.Until(deadline)/10)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-margin))
+		defer cancel()
+	}
+	for ctx.Err() == nil && wait() {
+		ended := c.stepEnded
+		c.mu.Unlock()
+		select {
+		case <-ended:
+		case <-ctx.Done():
+		}
+		c.mu.Lock()
 	}
 }
 
-// startLoad starts reading a source's saved copy, once.
-func (c *Client) startLoad(s *fileSource) {
-	if s.diskTried {
-		return
-	}
-	s.diskTried = true
-	if c.stateDir == "" {
-		return
-	}
-	s.running = true
-	go c.load(s, c.sourceURL(s), c.stateDir)
+// checking reports whether a check of either file is due or running.
+func (c *Client) checking() bool {
+	return c.aniBridge.running || c.animeList.running || c.due(c.aniBridge.sourceState) || c.due(c.animeList.sourceState)
 }
 
 // startDue starts what is due and reports whether a request should wait for
-// a step to end and ask again, rather than use the held copies.
+// a step to end and ask again, rather than use the held copies. The read of
+// animap's saved copy is started and waited for with them.
 func (c *Client) startDue() (wait bool) {
+	wait = c.startAnimapLoad()
 	for _, source := range []*fileSource{&c.aniBridge, &c.animeList} {
-		c.startLoad(source)
-		if !source.running && c.due(source.sourceState) {
-			source.running = true
-			go c.refresh(source, c.sourceURL(source), c.stateDir, source.meta, source.saved)
+		url := c.url
+		if source == &c.animeList {
+			url = c.animeListsURL
 		}
+		switch {
+		case source.running:
+		case !source.diskTried && c.stateDir != "":
+			source.running = true
+			go c.load(source, url, c.stateDir)
+		case c.due(source.sourceState):
+			source.running = true
+			go c.refresh(source, url, c.stateDir, source.meta, source.saved)
+		}
+		source.diskTried = true
 		wait = wait || source.running && source.mustWait(c.clock())
 	}
 	return wait
 }
 
-func (c *Client) sourceURL(s *fileSource) string {
-	if s == &c.aniBridge {
-		return c.url
-	}
-	return c.animeListsURL
-}
-
-// finish ends a step and wakes every waiting request, as the next step of
-// this source may be due. The caller holds the client's lock.
-func (c *Client) finish(s *fileSource) {
-	s.running = false
+// signal wakes every waiting request after a step ended.
+func (c *Client) signal() {
 	close(c.stepEnded)
 	c.stepEnded = make(chan struct{})
 }
 
-// load installs the saved copy. Without a usable one the source stays empty
-// and is downloaded.
+// load installs the saved copy, then starts its check when that is due.
+// Without a usable copy the source stays empty and is downloaded.
 func (c *Client) load(s *fileSource, url, dir string) {
-	var install func() int
-	data, meta, err := readSaved(dir, s.file, url)
-	if err == nil {
-		install, err = s.parse(data)
-	}
+	removeTemporary(dir, s.file, time.Now().Add(-staleTemporary))
+	install, meta, err := s.readSaved(dir, url)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.finish(s)
-	if err != nil {
-		return
+	if err == nil {
+		checked := meta.CheckedAt
+		if checked.After(c.clock()) {
+			checked = time.Time{} // a clock was wrong, so check now
+		}
+		s.meta, s.saved = meta, true
+		s.loaded(install(), checked)
 	}
-	checked := meta.CheckedAt
-	if checked.After(c.clock()) {
-		checked = time.Time{} // a clock was wrong, so check now
-	}
-	s.meta, s.saved = meta, true
-	s.loaded(install(), checked)
+	s.running = false
+	c.startDue()
+	c.signal()
 }
 
 // refresh checks for a new file and downloads it when there is one. It runs
 // apart from the request that found the check due, which may end before it.
 func (c *Client) refresh(s *fileSource, url, dir string, held fileMeta, saved bool) {
-	var install func() int
-	data, meta, err := c.fetch(context.Background(), s.name, url, held)
-	if err == nil && data != nil {
-		install, err = s.parse(data)
+	conditional := held
+	if dir != "" && !saved {
+		// The held copy never reached the disk. Download it again rather
+		// than ask whether it changed, so that saving it is tried again.
+		conditional.ETag = ""
 	}
-	if err == nil {
+	install, meta, stored, err := c.fetch(context.Background(), s, url, dir, conditional)
+	if err != nil {
+		if saved && !held.CheckFailed {
+			held.CheckFailed = true
+			_ = saveMeta(dir, s.file, held)
+		}
+	} else {
+		if install != nil {
+			saved = stored
+		}
 		// Saving is best effort: the copy in memory works without it, and a
 		// file and meta that do not match are downloaded again.
-		if data != nil {
-			saved = saveFile(dir, s.file, data) == nil
-		}
 		if saved {
 			saved = saveMeta(dir, s.file, meta) == nil
 		}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.finish(s)
+	defer c.signal()
+	s.running = false
 	if err != nil {
+		s.meta.CheckFailed = true
 		s.failed(err, c.clock())
 		return
 	}
@@ -177,8 +227,9 @@ func (c *Client) refresh(s *fileSource, url, dir string, held fileMeta, saved bo
 	s.loaded(entries, meta.CheckedAt)
 }
 
-// fetch downloads a file, or returns nil data when held is still current.
-func (c *Client) fetch(ctx context.Context, name, url string, held fileMeta) ([]byte, fileMeta, error) {
+// fetch downloads a file into dir, or returns no install when held is still
+// current. stored reports whether the file replaced the saved one.
+func (c *Client) fetch(ctx context.Context, s *fileSource, url, dir string, held fileMeta) (install func() int, meta fileMeta, stored bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, fileTimeout)
 	defer cancel()
 	ctx, stop := context.WithCancelCause(ctx)
@@ -187,11 +238,11 @@ func (c *Client) fetch(ctx context.Context, name, url string, held fileMeta) ([]
 		stop(fmt.Errorf("the host sent nothing for %s", c.stallTimeout))
 	})
 	defer stall.Stop()
-	fail := func(action string, err error) ([]byte, fileMeta, error) {
+	fail := func(action string, err error) (func() int, fileMeta, bool, error) {
 		if ctx.Err() != nil {
 			err = context.Cause(ctx)
 		}
-		return nil, fileMeta{}, fmt.Errorf("%s %s mappings: %w", action, name, err)
+		return nil, fileMeta{}, false, fmt.Errorf("%s %s mappings: %w", action, s.name, err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -209,8 +260,8 @@ func (c *Client) fetch(ctx context.Context, name, url string, held fileMeta) ([]
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotModified && held.ETag != "" {
-		held.CheckedAt = c.clock().UTC()
-		return nil, held, nil
+		held.CheckedAt, held.CheckFailed = c.clock().UTC(), false
+		return nil, held, false, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fail("download", fmt.Errorf("HTTP %d", resp.StatusCode))
@@ -222,30 +273,67 @@ func (c *Client) fetch(ctx context.Context, name, url string, held fileMeta) ([]
 		}
 		return n, err
 	})
-	data, err := io.ReadAll(io.LimitReader(body, maxMappingsSize+1))
+	tmp := newTemporary(dir, s.file)
+	defer tmp.discard()
+	install, sum, err := s.receive(io.TeeReader(body, tmp))
 	if err != nil {
-		return fail("read", err)
-	}
-	if len(data) > maxMappingsSize {
-		return fail("read", fmt.Errorf("larger than %d bytes", maxMappingsSize))
+		var readErr *fileReadError
+		if errors.As(err, &readErr) {
+			return fail("read", readErr.err)
+		}
+		return nil, fileMeta{}, false, err
 	}
 	now := c.clock().UTC()
-	return data, fileMeta{URL: url, ETag: resp.Header.Get("ETag"), SHA256: checksum(data), FetchedAt: now, CheckedAt: now}, nil
+	meta = fileMeta{URL: url, ETag: resp.Header.Get("ETag"), SHA256: sum, FetchedAt: now, CheckedAt: now}
+	return install, meta, tmp.replace() == nil, nil
 }
 
 type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
-func checksum(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+// fileReadError is a file that could not be read to its end or is too large,
+// rather than one with bad content.
+type fileReadError struct{ err error }
+
+func (e *fileReadError) Error() string { return e.err.Error() }
+
+// receive parses a file while hashing it, so the document is not held in
+// memory, and returns the whole file's checksum. The caller installs the
+// result only once it is satisfied with that.
+func (s *fileSource) receive(r io.Reader) (install func() int, sum string, err error) {
+	hash := sha256.New()
+	limited := &io.LimitedReader{R: r, N: maxMappingsSize + 1}
+	var readErr error
+	tee := io.TeeReader(readerFunc(func(p []byte) (int, error) {
+		if readErr != nil {
+			return 0, readErr
+		}
+		n, err := limited.Read(p)
+		if err != nil && err != io.EOF {
+			readErr = err
+		}
+		return n, err
+	}), hash)
+	install, parseErr := s.parse(tee)
+	// Read what the parser left, so the checksum covers the whole file and a
+	// cut-off or oversized one is reported as such.
+	_, _ = io.Copy(io.Discard, tee)
+	switch {
+	case readErr != nil:
+		return nil, "", &fileReadError{readErr}
+	case limited.N <= 0:
+		return nil, "", &fileReadError{fmt.Errorf("larger than %d bytes", maxMappingsSize)}
+	case parseErr != nil:
+		return nil, "", parseErr
+	}
+	return install, hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 // readSaved reads the saved copy of a file, refusing one from another URL or
 // one that does not match its checksum.
-func readSaved(dir, file, url string) ([]byte, fileMeta, error) {
-	encoded, err := os.ReadFile(filepath.Join(dir, file+".meta"))
+func (s *fileSource) readSaved(dir, url string) (func() int, fileMeta, error) {
+	encoded, err := os.ReadFile(filepath.Join(dir, s.file+".meta"))
 	if err != nil {
 		return nil, fileMeta{}, err
 	}
@@ -256,14 +344,19 @@ func readSaved(dir, file, url string) ([]byte, fileMeta, error) {
 	if meta.URL != url {
 		return nil, fileMeta{}, errors.New("saved mappings come from another URL")
 	}
-	data, err := os.ReadFile(filepath.Join(dir, file))
+	file, err := os.Open(filepath.Join(dir, s.file))
 	if err != nil {
 		return nil, fileMeta{}, err
 	}
-	if checksum(data) != meta.SHA256 {
+	defer file.Close()
+	install, sum, err := s.receive(file)
+	if err != nil {
+		return nil, fileMeta{}, err
+	}
+	if sum != meta.SHA256 {
 		return nil, fileMeta{}, errors.New("saved mappings do not match their checksum")
 	}
-	return data, meta, nil
+	return install, meta, nil
 }
 
 func saveMeta(dir, file string, meta fileMeta) error {
@@ -271,26 +364,68 @@ func saveMeta(dir, file string, meta fileMeta) error {
 	if err != nil {
 		return err
 	}
-	return saveFile(dir, file+".meta", encoded)
+	tmp := newTemporary(dir, file+".meta")
+	defer tmp.discard()
+	_, _ = tmp.Write(encoded)
+	return tmp.replace()
 }
 
-// saveFile replaces a file in one step, so a reader or a crash never sees
-// part of it.
-func saveFile(dir, file string, data []byte) error {
+// temporaryFile is a file written beside the one it then replaces in one
+// step, so a reader or a crash never sees part of it. Writing never fails,
+// so a full disk does not end a download; replace reports what went wrong.
+type temporaryFile struct {
+	path string
+	file *os.File
+	err  error
+}
+
+func newTemporary(dir, file string) *temporaryFile {
 	if dir == "" {
-		return errors.New("no state directory")
+		return &temporaryFile{err: errors.New("no state directory")}
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+	t := &temporaryFile{path: filepath.Join(dir, file)}
+	if t.err = os.MkdirAll(dir, 0o700); t.err == nil {
+		t.file, t.err = os.CreateTemp(dir, file+"-*.tmp")
 	}
-	tmp, err := os.CreateTemp(dir, file+"-*.tmp")
-	if err != nil {
-		return err
+	return t
+}
+
+func (t *temporaryFile) Write(p []byte) (int, error) {
+	if t.err == nil {
+		_, t.err = t.file.Write(p)
 	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(data)
-	if err := errors.Join(err, tmp.Close()); err != nil {
-		return err
+	return len(p), nil
+}
+
+func (t *temporaryFile) replace() error {
+	if t.err == nil {
+		t.err = t.file.Close()
 	}
-	return os.Rename(tmp.Name(), filepath.Join(dir, file))
+	if t.err == nil {
+		t.err = os.Rename(t.file.Name(), t.path)
+	}
+	return t.err
+}
+
+// discard removes the temporary file unless it replaced its target.
+func (t *temporaryFile) discard() {
+	if t.file != nil {
+		t.file.Close()
+		os.Remove(t.file.Name())
+	}
+}
+
+// removeTemporary deletes a source's temporary files last written before the
+// given time, which a killed process left.
+func removeTemporary(dir, file string, before time.Time) {
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".tmp") || !strings.HasPrefix(name, file+"-") && !strings.HasPrefix(name, file+".meta-") {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && info.Mode().IsRegular() && info.ModTime().Before(before) {
+			os.Remove(filepath.Join(dir, name))
+		}
+	}
 }

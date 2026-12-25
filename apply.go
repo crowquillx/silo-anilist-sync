@@ -74,6 +74,30 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 	var outcomes []exportOutcome
 	failure := ""
 	deferred := false
+	// settle notes an event's result for the status page. It returns the
+	// fault for the whole batch when AniList rejected the credential.
+	settle := func(i int) *pluginv1.WatchSyncFault {
+		event := events[i]
+		if fault := results[i].GetFault(); fault.GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL {
+			// A rejected credential fails every event. Report it for the
+			// whole batch so Silo keeps the events and asks for a reconnect,
+			// instead of recording each one as failed.
+			s.status.recordCall(ctx, userID, auth.GetCapabilityId(), auth.GetCredentials().GetAccessToken(), true, fault.GetSafeMessage())
+			s.status.recordExports(ctx, userID, outcomes)
+			return fault
+		}
+		if needsAniList(event, behaviors[i], verified[i]) || results[i].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
+			outcome := outcomeFor(event, results[i])
+			outcomes = append(outcomes, outcome)
+			if outcome.status == "retry" && failure == "" {
+				failure = outcome.reason
+			}
+		}
+		return nil
+	}
+	// unmapped are the events the held mappings do not cover while a check
+	// for newer ones is not done. They are settled after all the others.
+	var unmapped []int
 	for i, event := range events {
 		reachesAniList := results[i] == nil && needsAniList(event, behaviors[i], verified[i])
 		if results[i] == nil {
@@ -85,21 +109,31 @@ func (s *server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 				results[i] = deferredResult(event.GetEventId())
 				continue
 			}
+			if reachesAniList && dataset.Unchecked() && !mapsEvent(ctx, dataset, event, shoko) {
+				unmapped = append(unmapped, i)
+				continue
+			}
 			results[i] = applyVerifiedEvent(ctx, client, dataset, event, behaviors[i], verified[i], shoko)
 		}
-		if fault := results[i].GetFault(); fault.GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL {
-			// A rejected credential fails every event. Report it for the
-			// whole batch so Silo keeps the events and asks for a reconnect,
-			// instead of recording each one as failed.
-			s.status.recordCall(ctx, userID, auth.GetCapabilityId(), auth.GetCredentials().GetAccessToken(), true, fault.GetSafeMessage())
-			s.status.recordExports(ctx, userID, outcomes)
+		if fault := settle(i); fault != nil {
 			return &pluginv1.WatchSyncApplyEventsResponse{Fault: fault}, nil
 		}
-		if reachesAniList || results[i].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
-			outcome := outcomeFor(event, results[i])
-			outcomes = append(outcomes, outcome)
-			if outcome.status == "retry" && failure == "" {
-				failure = outcome.reason
+	}
+	if len(unmapped) > 0 {
+		dataset, err := s.checkedMappings(ctx)
+		for _, i := range unmapped {
+			switch {
+			case err != nil:
+				results[i] = applyErrorResult(events[i].GetEventId(), err)
+			case deadlineTooClose(ctx) && mapsEvent(ctx, dataset, events[i], shoko):
+				// Not a rate limit, for which Silo would hold back the whole
+				// connection: only this event has to come again.
+				results[i] = applyErrorResult(events[i].GetEventId(), errNoTimeLeft)
+			default:
+				results[i] = applyVerifiedEvent(ctx, client, dataset, events[i], behaviors[i], verified[i], shoko)
+			}
+			if fault := settle(i); fault != nil {
+				return &pluginv1.WatchSyncApplyEventsResponse{Fault: fault}, nil
 			}
 		}
 	}
@@ -153,8 +187,50 @@ func deadlineTooClose(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
-	needed := anilist.EstimatedDelay(requestsPerEvent) + requestsPerEvent*requestAllowance + deadlineMargin
-	return time.Until(deadline) < needed
+	return time.Until(deadline) < exportAllowance()
+}
+
+func exportAllowance() time.Duration {
+	return anilist.EstimatedDelay(requestsPerEvent) + requestsPerEvent*requestAllowance + deadlineMargin
+}
+
+// errNoTimeLeft hands back an event whose mapping arrived too late in the call.
+var errNoTimeLeft = &mapping.TemporaryError{Err: errors.New("newer mappings arrived too late in this call; the next sync sends it")}
+
+// checkedMappings waits for the running check for newer mappings, leaving
+// time for one export before the call's deadline.
+func (s *server) checkedMappings(ctx context.Context) (mapping.Catalog, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-exportAllowance()))
+		defer cancel()
+	}
+	return s.mappings.Checked(ctx)
+}
+
+// mapsEvent reports whether applying an event would not end in a rejection
+// for its mapping. Any other outcome, such as a failed read, counts as
+// mapped, as newer mappings would not change it.
+func mapsEvent(ctx context.Context, dataset mapping.Catalog, event *pluginv1.WatchSyncEvent, shoko shokoLookup) bool {
+	scratch := &pluginv1.WatchSyncApplyResult{}
+	if isRating(event) {
+		if event.GetMedia().GetMediaType() != pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE {
+			return true
+		}
+		targets, failed := mappedTargets(ctx, dataset, event, scratch)
+		return !isRejected(failed) && len(targets) < 2
+	}
+	_, failed := mappedEventTargets(ctx, dataset, event, scratch, shoko)
+	return !isRejected(failed)
+}
+
+func isRejected(result *pluginv1.WatchSyncApplyResult) bool {
+	return result.GetStatus() == pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED
+}
+
+func isRating(event *pluginv1.WatchSyncEvent) bool {
+	return event.GetOperation() == pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SET_RATING ||
+		event.GetOperation() == pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_RATING
 }
 
 func deferredResult(eventID string) *pluginv1.WatchSyncApplyResult {
