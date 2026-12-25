@@ -161,7 +161,9 @@ func TestUnpacedReadsKeepTheirHeadroomDuringAReading(t *testing.T) {
 
 func TestPacedReadWaitsOutARefusal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		silo := &limitedSilo{answer: func(n int) (*http.Response, error) {
+		// With no latency, the other workers could read any number of items in
+		// the instant between the refusal and the pause.
+		silo := &limitedSilo{latency: 2 * time.Millisecond, answer: func(n int) (*http.Response, error) {
 			if n == 5 {
 				return respond(http.StatusTooManyRequests, "", "Retry-After", "61"), nil
 			}

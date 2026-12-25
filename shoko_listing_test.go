@@ -41,6 +41,7 @@ type siloModel struct {
 	mu       sync.Mutex
 	requests int
 	pages    int
+	seasons  int // season lists read, one for each series the listing does not answer for
 }
 
 const modelLibraries = 3
@@ -217,6 +218,7 @@ func (m *siloModel) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		s := m.series[i]
 		if len(parts) == 4 {
+			m.seasons++
 			for season := range 10 {
 				if len(s.season(season)) > 0 {
 					items = append(items, object{"season_number": season})
@@ -294,7 +296,7 @@ func (m *siloModel) indexes(t *testing.T, profile string) (own, listed *shokoInd
 	defer func() { http.DefaultTransport = old }()
 	client := silostate.NewClient(silostate.Config{BaseURL: "http://silo", APIKey: "key", ProfileID: profile})
 	own, _ = buildShokoIndex(context.Background(), client, time.Unix(0, 0))
-	m.requests, m.pages = 0, 0
+	m.requests, m.pages, m.seasons = 0, 0, 0
 	listed, err = buildShokoIndex(context.Background(), &listedCatalog{Client: client.Paced(modelPacer)}, time.Unix(0, 0))
 	return own, listed, err
 }
@@ -521,7 +523,7 @@ func TestIndexIsReadAsTheProfileWithoutAUsableListing(t *testing.T) {
 		"no profile libraries":  status("/profiles/p/libraries", http.StatusNotFound),
 		"listing refused":       status("/admin/catalog/items", http.StatusForbidden),
 		"listing keeps failing": status("/admin/catalog/items", http.StatusBadGateway),
-		"row out of order":      secondPage(`{"content_id":"a","type":"episode","series_id":"s1000","season_number":1,"episode_number":1,"versions":[]}`),
+		"row out of order":      secondPage(`{"content_id":"a","type":"episode","series_id":"s1001","season_number":1,"episode_number":1,"versions":[]}`),
 		"row without a season":  secondPage(`{"content_id":"z","type":"episode","series_id":"s1000","episode_number":1,"versions":[]}`),
 		"row without versions":  secondPage(`{"content_id":"z","type":"episode","series_id":"s1000","season_number":1,"episode_number":1}`),
 		"file without its path": secondPage(`{"content_id":"z","type":"episode","series_id":"s1000","season_number":1,"episode_number":1,"versions":[{"library_id":"0"}]}`),
@@ -540,8 +542,9 @@ func TestIndexIsReadAsTheProfileWithoutAUsableListing(t *testing.T) {
 		if err != nil || indexDiff(own, listed) != "" {
 			t.Errorf("%s: err %v, %s", name, err, indexDiff(own, listed))
 		}
-		if m.requests < 12*3 {
-			t.Errorf("%s: only %d requests, so the profile's own reads were not used", name, m.requests)
+		// The first page has most of one show. It must be dropped as well.
+		if m.seasons != 12 {
+			t.Errorf("%s: %d of 12 series were read as the profile", name, m.seasons)
 		}
 	}
 }

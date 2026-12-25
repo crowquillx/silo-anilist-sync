@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	sdkruntime "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtime"
 	"github.com/crowquillx/silo-anilist-sync/silostate"
 )
 
@@ -275,6 +277,49 @@ func TestPruningAtStartKeepsFreshIndexes(t *testing.T) {
 	if _, err := os.Stat(old); err != nil {
 		t.Error(err)
 	}
+}
+
+// The test runs itself again as the plugin, to go through main.
+func TestStartPrunesOldIndexes(t *testing.T) {
+	if os.Getenv("TEST_RUN_PLUGIN") != "" {
+		// Well before the plugin first downloads mappings.
+		time.AfterFunc(10*time.Second, func() { os.Exit(1) })
+		main()
+		return
+	}
+	cache := t.TempDir()
+	dir := filepath.Join(cache, "plugin-state", pluginID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, shokoIndexFilePrefix+"old.json")
+	if err := os.WriteFile(old, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	expired := time.Now().Add(-shokoIndexUsable)
+	if err := os.Chtimes(old, expired, expired); err != nil {
+		t.Fatal(err)
+	}
+	plugin := exec.Command(os.Args[0], "-test.run=^TestStartPrunesOldIndexes$")
+	plugin.Env = append(os.Environ(), "TEST_RUN_PLUGIN=1", "SILO_PLUGIN_CACHE_DIR="+cache,
+		"PLUGIN_UNIX_SOCKET_DIR="+cache, sdkruntime.MagicCookieKey+"="+sdkruntime.MagicCookieValue)
+	if err := plugin.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- plugin.Wait() }()
+	for {
+		if _, err := os.Stat(old); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		select {
+		case err := <-exited:
+			t.Fatalf("the plugin ended (%v) and left the old index", err)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	_ = plugin.Process.Kill()
+	<-exited
 }
 
 // Pruning must not find a file old, and remove it after a save replaced it.
