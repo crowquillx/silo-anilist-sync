@@ -167,6 +167,9 @@ func mergeStatus(saved, current persistedStatus) persistedStatus {
 		saved.Accounts = make(map[string]*accountStatus)
 	}
 	for key, account := range current.Accounts {
+		if old := saved.Accounts[key]; old != nil {
+			mergeAccount(old, account)
+		}
 		saved.Accounts[key] = account
 	}
 	saved.Problems = append(current.Problems, saved.Problems...)
@@ -177,6 +180,78 @@ func mergeStatus(saved, current persistedStatus) persistedStatus {
 		saved.Rescan = current.Rescan
 	}
 	return saved
+}
+
+// mergeAccount fills in from the saved account what has not been seen again
+// since the plugin started.
+func mergeAccount(saved, account *accountStatus) {
+	if account.Name == "" {
+		account.Name, account.ProfileURL = saved.Name, saved.ProfileURL
+	}
+	if account.Capability == "" {
+		account.Capability = saved.Capability
+	}
+	if account.TokenExpiresAt.IsZero() {
+		account.TokenExpiresAt = saved.TokenExpiresAt
+	}
+	if account.NeedsReconnect && saved.NeedsReconnect {
+		account.ReconnectAt = saved.ReconnectAt
+	}
+	if account.LastExportAt.IsZero() {
+		account.LastExportAt = saved.LastExportAt
+	}
+	account.Exports.Applied += saved.Exports.Applied
+	account.Exports.NoChange += saved.Exports.NoChange
+	account.Exports.Rejected += saved.Exports.Rejected
+	account.Exports.Retried += saved.Exports.Retried
+	if account.ImportRatings == 0 {
+		account.ImportRatings = saved.ImportRatings
+	}
+	if !account.ImportFull {
+		titles, ids, count := account.UnmappedTitles, account.UnmappedIDs, account.UnmappedCount
+		account.UnmappedTitles, account.UnmappedIDs = saved.UnmappedTitles, saved.UnmappedIDs
+		account.UnmappedCount = max(saved.UnmappedCount, count)
+		account.addUnmapped(titles, ids)
+	}
+	if account.LastImportAt.IsZero() {
+		account.LastImportAt, account.ImportFull = saved.LastImportAt, saved.ImportFull
+		account.ImportEntries, account.ImportStates = saved.ImportEntries, saved.ImportStates
+	}
+	if account.LastErrorAt.IsZero() {
+		account.LastError, account.LastErrorAt = saved.LastError, saved.LastErrorAt
+	}
+}
+
+// addUnmapped adds the unmapped entries the account does not list yet, given
+// as titles or as bare media IDs.
+func (a *accountStatus) addUnmapped(titles []unmappedTitle, ids []int) {
+	known := make(map[int]bool, len(a.UnmappedTitles)+len(a.UnmappedIDs))
+	for _, title := range a.UnmappedTitles {
+		known[title.MediaID] = true
+	}
+	for _, id := range a.UnmappedIDs {
+		known[id] = true
+	}
+	for _, title := range titles {
+		if known[title.MediaID] {
+			continue
+		}
+		known[title.MediaID] = true
+		if len(a.UnmappedTitles) < maxUnmappedTitles {
+			a.UnmappedTitles = append(a.UnmappedTitles, title)
+		} else {
+			a.UnmappedIDs = append(a.UnmappedIDs, title.MediaID)
+		}
+	}
+	for _, id := range ids {
+		if !known[id] {
+			known[id] = true
+			a.UnmappedIDs = append(a.UnmappedIDs, id)
+		}
+	}
+	// A saved count can cover entries whose IDs were not saved, so an entry
+	// that looks new may be one of them.
+	a.UnmappedCount = max(a.UnmappedCount, len(known))
 }
 
 // update applies fn to the status and schedules a save.
@@ -455,29 +530,11 @@ func (s *statusStore) recordImport(ctx context.Context, userID int, summary impo
 			account.UnmappedTitles = nil
 			account.UnmappedIDs = nil
 		}
-		known := make(map[int]bool, len(account.UnmappedTitles)+len(account.UnmappedIDs))
-		for _, title := range account.UnmappedTitles {
-			known[title.MediaID] = true
+		titles := make([]unmappedTitle, len(summary.unmapped))
+		for i, entry := range summary.unmapped {
+			titles[i] = unmappedTitle{MediaID: entry.Media.ID, Title: truncateText(entry.PreferredTitle()), Format: entry.Media.Format}
 		}
-		for _, id := range account.UnmappedIDs {
-			known[id] = true
-		}
-		for _, entry := range summary.unmapped {
-			if known[entry.Media.ID] {
-				continue
-			}
-			known[entry.Media.ID] = true
-			if len(account.UnmappedTitles) < maxUnmappedTitles {
-				account.UnmappedTitles = append(account.UnmappedTitles, unmappedTitle{
-					MediaID: entry.Media.ID, Title: truncateText(entry.PreferredTitle()), Format: entry.Media.Format,
-				})
-			} else {
-				account.UnmappedIDs = append(account.UnmappedIDs, entry.Media.ID)
-			}
-		}
-		// A saved count can cover entries whose IDs were not saved, so an
-		// entry that looks new may be one of them.
-		account.UnmappedCount = max(account.UnmappedCount, len(known))
+		account.addUnmapped(titles, nil)
 		if summary.full && !summary.again {
 			if p.Rescan.Done == nil {
 				p.Rescan.Done = make(map[string]time.Time)

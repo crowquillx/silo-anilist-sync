@@ -111,6 +111,43 @@ func TestStatusDoesNotReplaceASavedCopyItCouldNotRead(t *testing.T) {
 	}
 }
 
+func TestStatusKeepsSavedAccountDetailsAfterAFailedLoad(t *testing.T) {
+	ctx := context.Background()
+	store := &memoryStore{}
+	entry := func(id int) anilist.ListEntry {
+		e := anilist.ListEntry{}
+		e.Media.ID = id
+		return e
+	}
+	first := storeWith(store, time.Now)
+	for _, id := range []int{7, 8} {
+		first.recordAccount(ctx, "anilist", anilist.Account{ID: id, Name: "saved"}, "token")
+		first.recordExports(ctx, id, []exportOutcome{{item: "Alpha", status: "applied"}})
+		first.recordImport(ctx, id, importSummary{full: true, entries: 5, states: 12, unmapped: []anilist.ListEntry{entry(1), entry(2)}}, false)
+	}
+	first.save()
+
+	store.readErr = errors.New("host not ready")
+	now := time.Now()
+	second := storeWith(store, func() time.Time { return now })
+	second.recordExports(ctx, 7, []exportOutcome{{item: "Beta", status: "applied"}})
+	second.recordImport(ctx, 8, importSummary{entries: 1, unmapped: []anilist.ListEntry{entry(2), entry(3)}}, false)
+	store.readErr = nil
+	now = now.Add(statusLoadInterval)
+	second.save()
+
+	var written persistedStatus
+	if err := json.Unmarshal(store.values[statusStateKey], &written); err != nil {
+		t.Fatal(err)
+	}
+	if got := written.Accounts["7"]; got.Name != "saved" || got.Exports.Applied != 2 || got.ImportEntries != 5 || !got.ImportFull || got.UnmappedCount != 2 || len(got.UnmappedTitles) != 2 {
+		t.Fatalf("exporting account = %#v", got)
+	}
+	if got := written.Accounts["8"]; got.Name != "saved" || got.Exports.Applied != 1 || got.ImportEntries != 1 || got.ImportFull || got.UnmappedCount != 3 || len(got.UnmappedTitles) != 3 {
+		t.Fatalf("importing account = %#v", got)
+	}
+}
+
 func TestStatusStaysWithinTheInstanceStateLimit(t *testing.T) {
 	status := &statusStore{now: time.Now}
 	ctx := context.Background()
