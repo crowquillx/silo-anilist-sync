@@ -119,6 +119,9 @@ func (c *Client) ReadMediaEntries(ctx context.Context, mediaIDs []int) (map[int]
 	return entries, nil
 }
 
+// Listed reports whether the anime is on the list, or will be once saved.
+func (m *MediaEntry) Listed() bool { return m.entry != nil }
+
 // Changed reports whether there is anything to save.
 func (m *MediaEntry) Changed() bool { return len(m.changes) > 0 }
 
