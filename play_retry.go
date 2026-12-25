@@ -168,8 +168,8 @@ func (r *playRetries) limitLocked(fault *pluginv1.WatchSyncFault) {
 	}
 }
 
-// run tries the kept plays until none is left. The first failure
-// ends a round, so an outage costs one attempt per round however many plays
+// run tries the kept plays until none is left. The first failure ends a
+// round, so an outage costs one attempt per round however many plays
 // wait.
 func (r *playRetries) run() {
 	// Silo stops a plugin it has not used for a while.
